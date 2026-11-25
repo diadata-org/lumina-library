@@ -85,8 +85,37 @@ func OracleUpdateExecutor(
 	batchSize int,
 	filtersChannel <-chan []models.FilterPoint,
 ) {
+	static := Endpoints{Conn: conn, ConnBackup: connBackup, Contract: contract, ContractBackup: contractBackup}
+	runOracleUpdateExecutor(auth, func() Endpoints { return static }, nil, chainId, decimals, batchSize, filtersChannel)
+}
+
+// OracleUpdateExecutorSwitchable behaves like OracleUpdateExecutor, but takes the active RPC endpoints from the
+// switcher for every update, so that an RPC switch (Conduit <-> Anvil) takes effect immediately.
+func OracleUpdateExecutorSwitchable(
+	auth *bind.TransactOpts,
+	switcher *RPCSwitcher,
+	chainId int64,
+	decimals int,
+	batchSize int,
+	filtersChannel <-chan []models.FilterPoint,
+) {
+	runOracleUpdateExecutor(auth, switcher.Endpoints, switcher, chainId, decimals, batchSize, filtersChannel)
+}
+
+func runOracleUpdateExecutor(
+	auth *bind.TransactOpts,
+	endpoints func() Endpoints,
+	switcher *RPCSwitcher,
+	chainId int64,
+	decimals int,
+	batchSize int,
+	filtersChannel <-chan []models.FilterPoint,
+) {
 
 	for filterPoints := range filtersChannel {
+		// Snapshot of the endpoints for this update.
+		ep := endpoints()
+		conn, connBackup, contract, contractBackup := ep.Conn, ep.ConnBackup, ep.Contract, ep.ContractBackup
 		keysMap := make(map[string]struct{})
 
 		timestamp := time.Now().Unix()
@@ -140,11 +169,16 @@ func OracleUpdateExecutor(
 				if err != nil {
 					log.Warnf("updater - Failed to update Oracle batch %d: %v. Retry with backup node.", i+1, err)
 					err := updateOracleMultiValues(connBackup, contractBackup, auth, chainId, batchKeys, batchValues, timestamp)
+					if switcher != nil {
+						switcher.ReportUpdateResult(err)
+					}
 					if err != nil {
 						log.Errorf("backup updater - Failed to update Oracle batch %d: %v.", i+1, err)
 						allSuccessful = false
 						break
 					}
+				} else if switcher != nil {
+					switcher.ReportUpdateResult(nil)
 				}
 			}
 
@@ -157,10 +191,15 @@ func OracleUpdateExecutor(
 			if err != nil {
 				log.Warnf("updater - Failed to update Oracle: %v. Retry with backup node.", err)
 				err := updateOracleMultiValues(connBackup, contractBackup, auth, chainId, keys, values, timestamp)
+				if switcher != nil {
+					switcher.ReportUpdateResult(err)
+				}
 				if err != nil {
 					log.Errorf("backup updater - Failed to update Oracle: %v.", err)
 					return
 				}
+			} else if switcher != nil {
+				switcher.ReportUpdateResult(nil)
 			}
 		}
 	}
