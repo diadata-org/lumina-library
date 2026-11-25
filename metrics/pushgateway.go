@@ -18,11 +18,14 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-func PushMetricsToPushgateway(m *Metrics, startTime time.Time, conn *ethclient.Client, privateKey *ecdsa.PrivateKey, deployedContract string) {
+// PushMetricsToPushgateway pushes metrics every 30 seconds. getConn is evaluated on every iteration, so the
+// metrics follow RPC switches (e.g. Conduit <-> Anvil).
+func PushMetricsToPushgateway(m *Metrics, startTime time.Time, getConn func() *ethclient.Client, privateKey *ecdsa.PrivateKey, deployedContract string) {
 	const sampleWindowSize = 5                         // Number of samples to calculate the rolling average
 	cpuSamples := make([]float64, 0, sampleWindowSize) // Circular buffer for CPU usage samples
 
 	for {
+		conn := getConn()
 		uptime := time.Since(startTime).Hours()
 		m.uptime.Set(uptime)
 

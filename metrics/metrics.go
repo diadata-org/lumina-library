@@ -171,6 +171,37 @@ func StartMetrics(
 	imageVersion string,
 	chainID int64,
 	exchangePairsEnv string) {
+	StartMetricsWithClientProvider(
+		func() *ethclient.Client { return conn },
+		privateKey,
+		deployedContract,
+		pushgatewayURL,
+		authUser,
+		authPassword,
+		enablePrometheusServer,
+		nodeOperatorName,
+		metricsPort,
+		imageVersion,
+		chainID,
+		exchangePairsEnv,
+	)
+}
+
+// StartMetricsWithClientProvider is like StartMetrics, but queries the node through getConn on every metrics
+// iteration, so that the metrics follow RPC switches.
+func StartMetricsWithClientProvider(
+	getConn func() *ethclient.Client,
+	privateKey *ecdsa.PrivateKey,
+	deployedContract string,
+	pushgatewayURL string,
+	authUser string,
+	authPassword string,
+	enablePrometheusServer string,
+	nodeOperatorName string,
+	metricsPort string,
+	imageVersion string,
+	chainID int64,
+	exchangePairsEnv string) {
 	// get hostname of the container so that we can display it in monitoring dashboards
 	hostname, err := os.Hostname()
 	if err != nil {
@@ -239,6 +270,6 @@ func StartMetrics(
 		}
 
 		// Push metrics to Pushgateway if enabled
-		go PushMetricsToPushgateway(m, startTime, conn, privateKey, deployedContract)
+		go PushMetricsToPushgateway(m, startTime, getConn, privateKey, deployedContract)
 	}
 }
