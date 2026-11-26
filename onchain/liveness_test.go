@@ -159,3 +159,40 @@ func TestNonceErrorAfterSwitchPanics(t *testing.T) {
 		t.Fatal("successful update must clear the post-switch window")
 	}
 }
+
+func TestStartOnAnvilSwitchesBackWhenLive(t *testing.T) {
+	main := fakeNode(t, "0x41a", false)
+	anvil := fakeNode(t, "0x41a", false)
+	defer main.Close()
+	defer anvil.Close()
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"chainId":1050,"live":true,"blockNumber":1,"ageSeconds":1,"checkedAt":"2026-11-23T10:45:57Z"}`))
+	}))
+	defer api.Close()
+
+	key, _ := crypto.GenerateKey()
+	initial, _ := ethclient.Dial(anvil.URL)
+	s := NewRPCSwitcher(api.URL, main.URL, main.URL, anvil.URL, "0x0000000000000000000000000000000000000001", 1050, key,
+		Endpoints{Conn: initial, ConnBackup: initial, UsingBackupNode: true})
+	if !s.onAnvil {
+		t.Fatal("must start in anvil mode")
+	}
+	s.checkOnce(context.Background())
+	if s.onAnvil || s.Endpoints().UsingBackupNode {
+		t.Fatal("must switch to mainnet once live")
+	}
+}
+
+func TestFetchLiveness(t *testing.T) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"chainId":1050,"live":false,"blockNumber":64495263,"ageSeconds":1,"checkedAt":"2026-11-23T10:45:57.028682082Z"}`))
+	}))
+	defer api.Close()
+	resp, err := FetchLiveness(context.Background(), api.URL)
+	if err != nil || resp.Live || resp.ChainID != 1050 || resp.BlockNumber != 64495263 {
+		t.Fatalf("unexpected: %+v, %v", resp, err)
+	}
+	if _, err := FetchLiveness(context.Background(), "http://127.0.0.1:1"); err == nil {
+		t.Fatal("expected error for unreachable API")
+	}
+}

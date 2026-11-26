@@ -57,6 +57,7 @@ type RPCSwitcher struct {
 	account         common.Address
 
 	httpClient  *http.Client
+	checkNow    chan struct{}
 	initialConn *ethclient.Client
 	// Overridable for tests.
 	panicFn func(msg string)
@@ -68,7 +69,8 @@ type RPCSwitcher struct {
 	awaitingUpdate bool // true from a switch until the first successful update afterwards
 }
 
-// NewRPCSwitcher starts on the mainnet endpoints that were already set up by the caller.
+// NewRPCSwitcher starts on the endpoints that were already set up by the caller. Set initial.UsingBackupNode if they
+// point to the Anvil node (feeder started during an outage); mainnetNode/mainnetBackup always are the Conduit nodes.
 func NewRPCSwitcher(
 	livenessURL string,
 	mainnetNode string,
@@ -88,8 +90,10 @@ func NewRPCSwitcher(
 		chainID:         chainID,
 		account:         crypto.PubkeyToAddress(privateKey.PublicKey),
 		httpClient:      &http.Client{Timeout: livenessHTTPTimeout},
+		checkNow:        make(chan struct{}, 1),
 		panicFn:         func(msg string) { panic(msg) },
 		current:         initial,
+		onAnvil:         initial.UsingBackupNode,
 		initialConn:     initial.Conn,
 	}
 }
@@ -112,7 +116,17 @@ func (s *RPCSwitcher) Run(ctx context.Context) {
 			return
 		case <-ticker.C:
 			s.checkOnce(ctx)
+		case <-s.checkNow:
+			s.checkOnce(ctx)
 		}
+	}
+}
+
+// TriggerCheck asks Run to query the Liveness API immediately (non-blocking, coalesces repeated requests).
+func (s *RPCSwitcher) TriggerCheck() {
+	select {
+	case s.checkNow <- struct{}{}:
+	default:
 	}
 }
 
@@ -142,11 +156,21 @@ func (s *RPCSwitcher) checkOnce(ctx context.Context) {
 }
 
 func (s *RPCSwitcher) fetchLiveness(ctx context.Context) (*LivenessResponse, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.livenessURL, nil)
+	return fetchLiveness(ctx, s.httpClient, s.livenessURL)
+}
+
+// FetchLiveness queries the Liveness API once. It is meant for the startup decision of which RPC to use,
+// before a switcher exists.
+func FetchLiveness(ctx context.Context, livenessURL string) (*LivenessResponse, error) {
+	return fetchLiveness(ctx, &http.Client{Timeout: livenessHTTPTimeout}, livenessURL)
+}
+
+func fetchLiveness(ctx context.Context, client *http.Client, livenessURL string) (*LivenessResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, livenessURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	httpResp, err := s.httpClient.Do(req)
+	httpResp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}

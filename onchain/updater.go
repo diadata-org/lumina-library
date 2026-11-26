@@ -196,6 +196,12 @@ func runOracleUpdateExecutor(
 				}
 				if err != nil {
 					log.Errorf("backup updater - Failed to update Oracle: %v.", err)
+					if switcher != nil {
+						// Do not exit: the RPC may be down because of a Conduit outage. Skip this update and
+						// ask the switcher to check liveness right away instead of waiting for the next poll.
+						switcher.TriggerCheck()
+						continue
+					}
 					return
 				}
 			} else if switcher != nil {
