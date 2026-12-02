@@ -103,7 +103,7 @@ jobs:
 
             7. **Dependencies & Configuration**
                 - Are any newly introduced third-party dependencies necessary and vetted for security/maintenance? (Adding dependencies is a long-term commitment)
-                - Is the dependency compatible with Go 1.23.0 (current project version)?
+                - Is the dependency compatible with Go 1.26.11 (current project version)?
                 - Are environment variables properly documented and accessed via utils.Getenv()?
                 - Are configuration files (JSON) properly validated during parsing?
                 - For contract ABIs: Are bindings regenerated from official sources?

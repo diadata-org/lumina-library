@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-lumina-library is a Go library (v1.23.0) that provides decentralized price data aggregation for DIA (Decentralized Information & Analytics). It collects real-time trade data from multiple centralized exchanges (CEXs) and decentralized exchanges (DEXs), applies filters to aggregate prices, and supports on-chain price publishing via smart contracts.
+lumina-library is a Go library (Go 1.26.11) that provides decentralized price data aggregation for DIA (Decentralized Information & Analytics). It collects real-time trade data from multiple centralized exchanges (CEXs) and decentralized exchanges (DEXs), applies filters to aggregate prices, and supports on-chain price publishing via smart contracts.
 
 ## Development Commands
 
@@ -283,4 +283,4 @@ Key external dependencies:
 - `github.com/tidwall/gjson` - Fast JSON parsing
 - `github.com/tkanos/gonfig` - JSON configuration loading
 
-When adding new dependencies, ensure compatibility with Go 1.23.0 and vet for security/maintenance status.
+When adding new dependencies, ensure compatibility with Go 1.26.11 and vet for security/maintenance status.

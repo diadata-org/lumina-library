@@ -1,6 +1,6 @@
 module github.com/diadata-org/lumina-library
 
-go 1.23.0
+go 1.26.11
 
 require (
 	github.com/daoleno/uniswap-sdk-core v0.1.7
