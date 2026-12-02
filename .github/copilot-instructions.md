@@ -2,7 +2,7 @@
 
 ## About This Repository
 
-This is a Go library (v1.23.0) for decentralized price data aggregation for DIA (Decentralized Information & Analytics). We collect real-time trade data from centralized exchanges (CEXs) and decentralized exchanges (DEXs), apply filters to aggregate prices, and support on-chain price publishing via smart contracts.
+This is a Go library (Go 1.26.11) for decentralized price data aggregation for DIA (Decentralized Information & Analytics). We collect real-time trade data from centralized exchanges (CEXs) and decentralized exchanges (DEXs), apply filters to aggregate prices, and support on-chain price publishing via smart contracts.
 
 ## Architecture Overview
 
@@ -109,7 +109,7 @@ Follow Go idiomatic patterns:
 
 ### Dependencies
 
-- Maintain strict compatibility with **Go 1.23.0**
+- Maintain strict compatibility with **Go 1.26.11**
 - Vet new third-party dependencies for security and maintenance status
 - Regenerate contract ABI bindings from official sources
 - Keep dependencies minimal and justified
