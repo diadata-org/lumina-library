@@ -189,6 +189,17 @@ func (s *UniswapV2Scraper) watchSwaps(
 			select {
 			case rawSwap, ok := <-sink:
 				if ok {
+					if rawSwap.Raw.Removed { // log reverted by a chain reorg
+						continue
+					}
+					minRawAmount, _ := swapSanityConfig()
+					rawAmount0, rawAmount1 := v2PriceAmounts(rawSwap.Amount0In, rawSwap.Amount0Out, rawSwap.Amount1In, rawSwap.Amount1Out)
+					if !hasRoundingPrecision(rawAmount0, rawAmount1, minRawAmount) {
+						log.Debugf("UniswapV2 - skip swap with rounding-distorted price (amount0=%v, amount1=%v), pool=%s",
+							rawAmount0, rawAmount1, address.Hex())
+						continue
+					}
+
 					swap, err := s.normalizeUniswapSwap(*rawSwap)
 					if err != nil {
 						log.Error("UniswapV2 - error normalizing swap: ", err)

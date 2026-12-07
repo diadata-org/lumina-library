@@ -3,6 +3,7 @@ package scrapers
 import (
 	"math"
 	"math/big"
+	"sync"
 	"testing"
 	"time"
 
@@ -229,5 +230,72 @@ func TestMakeTrade(t *testing.T) {
 	}
 	if tr.Exchange.Name != "UniswapV3" || tr.Exchange.Blockchain != "ethereum" {
 		t.Fatalf("unexpected exchange: %+v", tr.Exchange)
+	}
+}
+
+// ---------------------------------------------------------
+// processOneSwap - sanity checks (rounding + price deviation)
+// ---------------------------------------------------------
+
+func TestProcessOneSwapSanityChecks(t *testing.T) {
+	addr := common.HexToAddress("0x0000000000000000000000000000000000000456")
+	// Token0: 18 decimals (e.g. WETH), Token1: 6 decimals (e.g. USDC), price ~3000.
+	pair := UniV3Pair{
+		Token0:   models.Asset{Symbol: "WETH", Decimals: 18},
+		Token1:   models.Asset{Symbol: "USDC", Decimals: 6},
+		Address:  addr,
+		Order:    0,
+		Divisor0: new(big.Float).SetInt(pow10Int(18)),
+		Divisor1: new(big.Float).SetInt(pow10Int(6)),
+		Fee:      0.003,
+	}
+	s := &UniswapV3Scraper{poolMap: map[common.Address]UniV3Pair{addr: pair}}
+	base := &BaseDEXScraper{
+		exchange:         models.Exchange{Name: UNISWAPV3_EXCHANGE, Blockchain: "Ethereum"},
+		lastTradeTimeMap: make(map[common.Address]time.Time),
+	}
+	lock := &sync.RWMutex{}
+	tradesChan := make(chan models.Trade, 10)
+
+	mkSwap := func(amount0, amount1 *big.Int, postPrice float64) *UniswapV3Pair.UniswapV3PairSwap {
+		return &UniswapV3Pair.UniswapV3PairSwap{
+			Amount0:      amount0,
+			Amount1:      amount1,
+			SqrtPriceX96: sqrtPriceX96FromPrice(postPrice, 18, 6),
+			Raw:          types.Log{Address: addr},
+		}
+	}
+
+	testCases := []struct {
+		name      string
+		swap      *UniswapV3Pair.UniswapV3PairSwap
+		wantTrade bool
+	}{
+		// No previous pool price: only the rounding check applies.
+		{"first swap", mkSwap(pow10Int(18), big.NewInt(-2991e6), 3000), true},
+		// Selling 1 WETH at ~3000*(1-fee) against pre-swap price 3000.
+		{"regular swap", mkSwap(pow10Int(18), big.NewInt(-2991e6), 2999), true},
+		// 3 raw units of USDC: price distorted by rounding. Price 2999 is still recorded.
+		{"dust swap", mkSwap(pow10Int(9), big.NewInt(-3), 2999), false},
+		// Execution at 2000 against pre-swap price 2999: dropped.
+		{"high impact swap", mkSwap(pow10Int(18), big.NewInt(-2000e6), 1500), false},
+		// Pre-swap price is now 1500 (post price of the dropped swap).
+		{"swap after impact", mkSwap(pow10Int(18), big.NewInt(-1495e6), 1500), true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			s.processOneSwap(base, pair, addr, tc.swap, tradesChan, lock)
+			select {
+			case trade := <-tradesChan:
+				if !tc.wantTrade {
+					t.Errorf("unexpected trade with price %v", trade.Price)
+				}
+			default:
+				if tc.wantTrade {
+					t.Errorf("expected a trade, got none")
+				}
+			}
+		})
 	}
 }

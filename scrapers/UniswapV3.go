@@ -24,6 +24,7 @@ type UniV3Pair struct {
 	Order       int
 	Divisor0    *big.Float
 	Divisor1    *big.Float
+	Fee         float64 // pool fee as a fraction, e.g. 0.003 for 0.3%
 }
 
 type UniswapV3Swap struct {
@@ -37,6 +38,7 @@ type UniswapV3Swap struct {
 type UniswapV3Scraper struct {
 	base    *BaseDEXScraper
 	poolMap map[common.Address]UniV3Pair
+	prices  poolPriceTracker // last post-swap sqrtPriceX96 per pool
 }
 
 // implements DEXHooks
@@ -106,6 +108,10 @@ func (h *uniswapV3Hooks) EnsurePair(
 		if err != nil {
 			return addr, 0, err
 		}
+		fee, err := caller.Fee(&bind.CallOpts{})
+		if err != nil {
+			return addr, 0, err
+		}
 
 		t0, err := models.GetAsset(token0Addr, base.exchange.Blockchain, base.RESTClient())
 		if err != nil {
@@ -126,6 +132,7 @@ func (h *uniswapV3Hooks) EnsurePair(
 			Order:    pool.Order,
 			Divisor0: d0,
 			Divisor1: d1,
+			Fee:      feeToFraction(fee),
 		}
 
 		lock.Lock()
@@ -181,6 +188,9 @@ func (h *uniswapV3Hooks) StartStream(
 						log.Debugf("%s - swaps channel closed for %s", h.ExchangeName(), addr.Hex())
 						return
 					}
+					if rawSwap.Raw.Removed { // log reverted by a chain reorg
+						continue
+					}
 					s.processOneSwap(base, pair, addr, rawSwap, tradesChan, lock)
 
 				case <-ctx.Done():
@@ -199,6 +209,9 @@ func (h *uniswapV3Hooks) StartStream(
 					if !ok {
 						log.Debugf("%s - swaps channel closed for %s", h.ExchangeName(), addr.Hex())
 						return
+					}
+					if rawSwap.Raw.Removed { // log reverted by a chain reorg
+						continue
 					}
 					s.processOneSwap(base, pair, addr, rawSwap, tradesChan, lock)
 
@@ -232,6 +245,7 @@ func (h *uniswapV3Hooks) OnPoolRemoved(
 	lock.Lock()
 	delete(h.s.poolMap, addr)
 	lock.Unlock()
+	h.s.prices.remove(addr)
 }
 
 // 5) OnOrderChanged: called when pool.Order changed in the config diff.
@@ -349,6 +363,17 @@ func (s *UniswapV3Scraper) normalizeUniV3Swap(swapI interface{}) (normalizedSwap
 	return
 }
 
+// rawSwapDataUniV3 extracts the raw amounts and the post-swap sqrtPriceX96 from a V3 swap event.
+func rawSwapDataUniV3(swapI interface{}) (amount0, amount1, sqrtPriceX96 *big.Int) {
+	switch swap := swapI.(type) {
+	case *UniswapV3Pair.UniswapV3PairSwap:
+		return swap.Amount0, swap.Amount1, swap.SqrtPriceX96
+	case *PancakeswapV3Pair.Pancakev3pairSwap:
+		return swap.Amount0, swap.Amount1, swap.SqrtPriceX96
+	}
+	return nil, nil, nil
+}
+
 func getSwapDataUniV3(swap UniswapV3Swap) (price float64, volume float64) {
 	volume = swap.Amount0
 	if swap.Amount0 == 0 {
@@ -410,12 +435,33 @@ func (s *UniswapV3Scraper) processOneSwap(
 	tradesChan chan models.Trade,
 	lock *sync.RWMutex,
 ) {
+	amount0, amount1, sqrtPriceX96 := rawSwapDataUniV3(rawSwap)
+	// Record the post-swap price before any early return, so that it serves as the
+	// pre-swap price of the next swap.
+	prevSqrtPriceX96 := s.prices.swap(addr, sqrtPriceX96)
+
+	minRawAmount, maxPriceDeviation := swapSanityConfig()
+	if !hasRoundingPrecision(amount0, amount1, minRawAmount) {
+		log.Debugf("%s - skip swap with rounding-distorted price (amount0=%v, amount1=%v), pool=%s",
+			base.exchange.Name, amount0, amount1, addr.Hex())
+		return
+	}
+
 	swap := s.normalizeUniV3Swap(rawSwap)
 
 	price, volume := getSwapDataUniV3(swap)
 	if math.IsNaN(price) || math.IsInf(price, 0) || price == 0 {
 		log.Debugf("%s - skip zero/+inf price, tx=%s", base.exchange.Name, swap.ID)
 		return
+	}
+
+	if prevSqrtPriceX96 != nil {
+		prePrice := sqrtPriceX96ToPrice(prevSqrtPriceX96, pair.Token0.Decimals, pair.Token1.Decimals)
+		if deviation, ok := checkPriceDeviation(price, prePrice, pair.Fee, maxPriceDeviation); !ok {
+			log.Warnf("%s - skip swap deviating from pool price: price=%v, pre-swap pool price=%v, deviation=%.4f, fee=%v, pool=%s, tx=%s",
+				base.exchange.Name, price, prePrice, deviation, pair.Fee, addr.Hex(), swap.ID)
+			return
+		}
 	}
 
 	t := makeTrade(

@@ -45,6 +45,7 @@ type UniswapV4Scraper struct {
 	subByAddr  map[common.Address]event.Subscription // key=addrKey
 	managerAdr common.Address
 	mu         sync.RWMutex
+	prices     poolPriceTracker // last post-swap sqrtPriceX96 per pool (key=addrKey)
 }
 
 type uniswapV4Hooks struct {
@@ -196,12 +197,36 @@ func (h *uniswapV4Hooks) StartStream(
 					log.Debugf("%s - swaps channel closed for %s", h.ExchangeName(), addrKey.Hex())
 					return
 				}
+				if rawSwap.Raw.Removed { // log reverted by a chain reorg
+					continue
+				}
+
+				// Record the post-swap price before any early continue, so that it serves
+				// as the pre-swap price of the next swap.
+				prevSqrtPriceX96 := s.prices.swap(addrKey, rawSwap.SqrtPriceX96)
+
+				minRawAmount, maxPriceDeviation := swapSanityConfig()
+				if !hasRoundingPrecision(rawSwap.Amount0, rawSwap.Amount1, minRawAmount) {
+					log.Debugf("%s - skip swap with rounding-distorted price (amount0=%v, amount1=%v), poolId=%s",
+						h.ExchangeName(), rawSwap.Amount0, rawSwap.Amount1, pair.PoolHex)
+					continue
+				}
 
 				swap := s.normalizeUniV4Swap(ctx, base, *rawSwap, pair)
 				price, volume := getSwapDataUniV4(swap)
 				if math.IsNaN(price) || math.IsInf(price, 0) || price == 0 {
 					log.Debugf("%s - skip zero/+inf price, tx=%s", h.ExchangeName(), swap.ID)
 					continue
+				}
+
+				if prevSqrtPriceX96 != nil {
+					prePrice := sqrtPriceX96ToPrice(prevSqrtPriceX96, pair.Token0.Decimals, pair.Token1.Decimals)
+					fee := feeToFraction(rawSwap.Fee)
+					if deviation, ok := checkPriceDeviation(price, prePrice, fee, maxPriceDeviation); !ok {
+						log.Warnf("%s - skip swap deviating from pool price: price=%v, pre-swap pool price=%v, deviation=%.4f, fee=%v, poolId=%s, tx=%s",
+							h.ExchangeName(), price, prePrice, deviation, fee, pair.PoolHex, swap.ID)
+						continue
+					}
 				}
 
 				t := makeTradeUniV4(
@@ -257,6 +282,7 @@ func (h *uniswapV4Hooks) OnPoolRemoved(
 	}
 	delete(s.poolMap, addrKey)
 	s.mu.Unlock()
+	s.prices.remove(addrKey)
 }
 
 func (h *uniswapV4Hooks) OnOrderChanged(
