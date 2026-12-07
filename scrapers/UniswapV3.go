@@ -108,9 +108,12 @@ func (h *uniswapV3Hooks) EnsurePair(
 		if err != nil {
 			return addr, 0, err
 		}
+		// The fee only feeds the price deviation check, so a failure must not stop scraping.
+		// With fee 0 the check is stricter by the fee, which DEX_SWAP_MAX_PRICE_DEVIATION covers.
 		fee, err := caller.Fee(&bind.CallOpts{})
 		if err != nil {
-			return addr, 0, err
+			log.Warnf("%s - could not read fee of pool %s, using 0 for the deviation check: %v", h.ExchangeName(), addr.Hex(), err)
+			fee = big.NewInt(0)
 		}
 
 		t0, err := models.GetAsset(token0Addr, base.exchange.Blockchain, base.RESTClient())
@@ -171,6 +174,10 @@ func (h *uniswapV3Hooks) StartStream(
 	log.Infof("%s - subscribe to %s with pair %s",
 		h.ExchangeName(), addr.Hex(), pair.Token0.Symbol+"-"+pair.Token1.Symbol)
 
+	// A (re)subscription may follow a gap with missed swaps, so the last known pool price
+	// is no valid pre-swap reference anymore.
+	s.prices.remove(addr)
+
 	sink, sub, err := s.GetAnySwapsChannel(base, addr)
 	if err != nil {
 		log.Errorf("%s - error fetching swaps channel for %s: %v", h.ExchangeName(), addr.Hex(), err)
@@ -187,9 +194,6 @@ func (h *uniswapV3Hooks) StartStream(
 					if !ok {
 						log.Debugf("%s - swaps channel closed for %s", h.ExchangeName(), addr.Hex())
 						return
-					}
-					if rawSwap.Raw.Removed { // log reverted by a chain reorg
-						continue
 					}
 					s.processOneSwap(base, pair, addr, rawSwap, tradesChan, lock)
 
@@ -209,9 +213,6 @@ func (h *uniswapV3Hooks) StartStream(
 					if !ok {
 						log.Debugf("%s - swaps channel closed for %s", h.ExchangeName(), addr.Hex())
 						return
-					}
-					if rawSwap.Raw.Removed { // log reverted by a chain reorg
-						continue
 					}
 					s.processOneSwap(base, pair, addr, rawSwap, tradesChan, lock)
 
@@ -363,15 +364,16 @@ func (s *UniswapV3Scraper) normalizeUniV3Swap(swapI interface{}) (normalizedSwap
 	return
 }
 
-// rawSwapDataUniV3 extracts the raw amounts and the post-swap sqrtPriceX96 from a V3 swap event.
-func rawSwapDataUniV3(swapI interface{}) (amount0, amount1, sqrtPriceX96 *big.Int) {
+// rawSwapDataUniV3 extracts the raw amounts, the post-swap sqrtPriceX96 and the reorg flag
+// from a V3 swap event.
+func rawSwapDataUniV3(swapI interface{}) (amount0, amount1, sqrtPriceX96 *big.Int, removed bool) {
 	switch swap := swapI.(type) {
 	case *UniswapV3Pair.UniswapV3PairSwap:
-		return swap.Amount0, swap.Amount1, swap.SqrtPriceX96
+		return swap.Amount0, swap.Amount1, swap.SqrtPriceX96, swap.Raw.Removed
 	case *PancakeswapV3Pair.Pancakev3pairSwap:
-		return swap.Amount0, swap.Amount1, swap.SqrtPriceX96
+		return swap.Amount0, swap.Amount1, swap.SqrtPriceX96, swap.Raw.Removed
 	}
-	return nil, nil, nil
+	return nil, nil, nil, false
 }
 
 func getSwapDataUniV3(swap UniswapV3Swap) (price float64, volume float64) {
@@ -435,7 +437,16 @@ func (s *UniswapV3Scraper) processOneSwap(
 	tradesChan chan models.Trade,
 	lock *sync.RWMutex,
 ) {
-	amount0, amount1, sqrtPriceX96 := rawSwapDataUniV3(rawSwap)
+	// Any event proves the subscription is alive, including swaps dropped below.
+	base.UpdateLastTradeTime(addr, time.Now(), lock)
+
+	amount0, amount1, sqrtPriceX96, removed := rawSwapDataUniV3(rawSwap)
+	if removed {
+		// Log reverted by a chain reorg. The tracker still holds the post-swap price of the
+		// orphaned swap, so the next swap may be checked against a slightly wrong reference.
+		return
+	}
+
 	// Record the post-swap price before any early return, so that it serves as the
 	// pre-swap price of the next swap.
 	prevSqrtPriceX96 := s.prices.swap(addr, sqrtPriceX96)
@@ -474,8 +485,6 @@ func (s *UniswapV3Scraper) processOneSwap(
 		base.exchange.Name,
 		base.exchange.Blockchain,
 	)
-
-	base.UpdateLastTradeTime(addr, t.Time, lock)
 
 	switch pair.Order {
 	case 0:

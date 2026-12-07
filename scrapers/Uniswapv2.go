@@ -189,6 +189,9 @@ func (s *UniswapV2Scraper) watchSwaps(
 			select {
 			case rawSwap, ok := <-sink:
 				if ok {
+					// Any event proves the subscription is alive, including swaps dropped below.
+					base.UpdateLastTradeTime(rawSwap.Raw.Address, time.Now(), lock)
+
 					if rawSwap.Raw.Removed { // log reverted by a chain reorg
 						continue
 					}
@@ -223,9 +226,6 @@ func (s *UniswapV2Scraper) watchSwaps(
 						base.exchange.Name,
 						base.exchange.Blockchain,
 					)
-
-					// update lastTradeTime
-					base.UpdateLastTradeTime(rawSwap.Raw.Address, t.Time, lock)
 
 					switch pair.Order {
 					case 0:

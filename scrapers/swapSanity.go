@@ -18,19 +18,32 @@ import (
 //     ~1/min(|amount0|, |amount1|) (raw units). Swaps where either side is below
 //     DEX_SWAP_MIN_RAW_AMOUNT are dropped. The default 10_000 bounds the rounding
 //     error to ~1bp. Decimals don't matter here, as rounding happens in raw units.
+//     Note the threshold is global: in economic terms, 10_000 raw units are 0.01 USDC
+//     (6 decimals) but $100 for a 2-decimal stablecoin (e.g. GUSD), where it drops most
+//     retail flow.
 //
 //  2. Price deviation check (concentrated liquidity pools, i.e. V3/V4): the Swap
 //     event's sqrtPriceX96 is the pool price AFTER the swap. Hence, the price after
 //     the previous swap is the pool price BEFORE the current swap (liquidity changes
 //     do not move the price in V3/V4). The execution price may deviate from this
 //     pre-swap price by the fee plus about half the price impact. Swaps deviating by
-//     more than fee + DEX_SWAP_MAX_PRICE_DEVIATION are dropped. This guards against
-//     high-impact swaps (e.g. flash loan manipulation) as well as data errors
-//     (decimals, token order). The first swap seen on a pool cannot be checked.
+//     more than fee + DEX_SWAP_MAX_PRICE_DEVIATION are dropped. The first swap seen on
+//     a pool cannot be checked.
 //     Curve emits no pool price, so the Curve scraper instead probes get_dy with a small
 //     amount at the block before the swap (see curveProbeAmount/curveSpotDeviation). As
 //     get_dy includes the fee, the same DEX_SWAP_MAX_PRICE_DEVIATION applies without a
 //     fee allowance.
+//
+//     This is an OUTLIER FILTER for single swaps: it catches data errors (decimals,
+//     token order) and the individual swap with extreme price impact. It is NOT a
+//     defense against price manipulation: the reference moves with the pool, so after
+//     a manipulating swap (which is dropped) all following swaps are compared with the
+//     manipulated pool price and pass until arbitrage restores it. Manipulation
+//     resistance must come from elsewhere (TWAP, liquidity weighting, cross-venue
+//     metafilters).
+//
+// All checks run after the pool's liveness timestamp is updated, so dropped swaps
+// still count as activity for the watchdog: they prove that the subscription is alive.
 
 const (
 	defaultMinRawAmount      = 10_000
@@ -115,7 +128,8 @@ func sqrtPriceX96ToPrice(sqrtPriceX96 *big.Int, decimals0, decimals1 uint8) floa
 // before the swap. fee is the pool fee as a fraction (e.g. 0.003 for 0.3%).
 // It returns the relative deviation and whether it is within fee + maxDeviation.
 func checkPriceDeviation(execPrice, prePrice, fee, maxDeviation float64) (deviation float64, ok bool) {
-	if prePrice <= 0 || math.IsNaN(prePrice) || math.IsInf(prePrice, 0) {
+	if prePrice <= 0 || math.IsNaN(prePrice) || math.IsInf(prePrice, 0) ||
+		execPrice <= 0 || math.IsNaN(execPrice) || math.IsInf(execPrice, 0) {
 		return math.Inf(1), false
 	}
 	deviation = math.Abs(execPrice/prePrice - 1)
@@ -129,11 +143,10 @@ func checkPriceDeviation(execPrice, prePrice, fee, maxDeviation float64) (deviat
 
 // feeToFraction converts a V3/V4 fee in hundredths of a bip (1e-6) into a fraction.
 func feeToFraction(fee *big.Int) float64 {
-	if fee == nil {
+	if fee == nil || !fee.IsInt64() {
 		return 0
 	}
-	f, _ := new(big.Float).Quo(new(big.Float).SetInt(fee), big.NewFloat(1e6)).Float64()
-	return f
+	return float64(fee.Int64()) / 1e6 // uint24 on-chain, always fits
 }
 
 // poolPriceTracker keeps the last observed post-swap sqrtPriceX96 per pool.

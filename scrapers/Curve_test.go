@@ -13,6 +13,7 @@ import (
 	curvefitwocryptooptimized "github.com/diadata-org/lumina-library/contracts/curve/curvefitwocrypto"
 	"github.com/diadata-org/lumina-library/contracts/curve/curvepool"
 	models "github.com/diadata-org/lumina-library/models"
+	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 )
@@ -433,22 +434,33 @@ func TestHandleRawSwapSanityChecks(t *testing.T) {
 		Raw: types.Log{Address: addr, BlockNumber: 100},
 	}
 	matchingPair := pair
-	matchingPair.UnderlyingMatches = true
+	matchingPair.Underlying = underlyingMatch
+	mismatchingPair := pair
+	mismatchingPair.Underlying = underlyingMismatch
+
+	resolvesMatch := func(context.Context, common.Address, int, common.Address) (bool, error) { return true, nil }
+	resolvesErr := func(context.Context, common.Address, int, common.Address) (bool, error) {
+		return false, errors.New("connection reset")
+	}
 
 	testCases := []struct {
-		name      string
-		pair      CurvePair
-		getDy     curveGetDyFunc
-		ev        interface{}
-		wantTrade bool
+		name           string
+		pair           CurvePair
+		getDy          curveGetDyFunc
+		underlying     curveUnderlyingFunc
+		ev             interface{}
+		wantTrade      bool
+		wantUnderlying curveUnderlyingState
 	}{
-		{"regular swap", pair, spot, exchange(1000e6, 999e6), true},
-		{"high impact swap", pair, spot, exchange(1000e6, 900e6), false},
-		{"probe fails open", pair, failing, exchange(1000e6, 900e6), true},
-		{"dust swap", pair, spot, exchange(1000, 999), false},
-		{"reorged log", pair, spot, removed, false},
-		{"underlying, coins differ", pair, spot, underlying, false},
-		{"underlying, coins match", matchingPair, spot, underlying, true},
+		{"regular swap", pair, spot, nil, exchange(1000e6, 999e6), true, underlyingUnknown},
+		{"high impact swap", pair, spot, nil, exchange(1000e6, 900e6), false, underlyingUnknown},
+		{"probe fails open", pair, failing, nil, exchange(1000e6, 900e6), true, underlyingUnknown},
+		{"dust swap", pair, spot, nil, exchange(1000, 999), false, underlyingUnknown},
+		{"reorged log", pair, spot, nil, removed, false, underlyingUnknown},
+		{"underlying, coins differ", mismatchingPair, spot, nil, underlying, false, underlyingMismatch},
+		{"underlying, coins match", matchingPair, spot, nil, underlying, true, underlyingMatch},
+		{"underlying, undecided then resolved", pair, spot, resolvesMatch, underlying, true, underlyingMatch},
+		{"underlying, undecided stays undecided", pair, spot, resolvesErr, underlying, false, underlyingUnknown},
 	}
 
 	for _, tc := range testCases {
@@ -458,7 +470,9 @@ func TestHandleRawSwapSanityChecks(t *testing.T) {
 				exchange:   CURVE_EXCHANGE,
 				blockchain: "Ethereum",
 				getDy:      tc.getDy,
+				underlying: tc.underlying,
 			}
+			delete(base.lastTradeTimeMap, addr)
 			tradesChan := make(chan models.Trade, 1)
 			s.handleRawSwap(context.Background(), tc.ev, base, addr, lock, tradesChan)
 			select {
@@ -470,6 +484,98 @@ func TestHandleRawSwapSanityChecks(t *testing.T) {
 				if tc.wantTrade {
 					t.Errorf("expected a trade, got none")
 				}
+			}
+			// Every event, including dropped ones, refreshes the watchdog's liveness timestamp.
+			if _, ok := base.lastTradeTimeMap[addr]; !ok {
+				t.Errorf("liveness timestamp not updated")
+			}
+			if got := s.poolMap[addr][0].Underlying; got != tc.wantUnderlying {
+				t.Errorf("underlying state = %v, want %v", got, tc.wantUnderlying)
+			}
+		})
+	}
+}
+
+func TestCurveSpotProbeCacheAndFailures(t *testing.T) {
+	addr := common.HexToAddress("0x0000000000000000000000000000000000000c02")
+	base := &BaseDEXScraper{lastTradeTimeMap: make(map[common.Address]time.Time)}
+	minRaw := big.NewInt(10_000)
+
+	calls := 0
+	fail := false
+	s := &CurveScraper{
+		getDy: func(_ context.Context, _ curveSwapKind, _ common.Address, _, _ int, dx *big.Int, _ uint64) (*big.Int, error) {
+			calls++
+			if fail {
+				return nil, errors.New("rpc down")
+			}
+			return new(big.Int).Set(dx), nil
+		},
+	}
+	swap := func(block uint64, sold int64) rawSwapData {
+		return rawSwapData{addr: addr, soldID: 0, boughtID: 1, sold: big.NewInt(sold), bought: big.NewInt(sold), blockNumber: block}
+	}
+
+	// Two swaps in the same block share one probe, even with different sizes.
+	if _, _, err := s.spotProbe(context.Background(), base, swap(100, 1e9), minRaw); err != nil {
+		t.Fatal(err)
+	}
+	dx, _, err := s.spotProbe(context.Background(), base, swap(100, 5e8), minRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("same block: got %d calls, want 1", calls)
+	}
+	if dx.Cmp(big.NewInt(1e6)) != 0 {
+		t.Fatalf("cached dx = %v, want the first probe's 1e6", dx)
+	}
+	// A new block needs a new probe.
+	if _, _, err := s.spotProbe(context.Background(), base, swap(101, 1e9), minRaw); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 {
+		t.Fatalf("new block: got %d calls, want 2", calls)
+	}
+
+	// Failures are counted per pool and reset by the next successful probe.
+	fail = true
+	for block := uint64(102); block < 102+curveProbeWarnAfter+1; block++ {
+		if _, _, err := s.spotProbe(context.Background(), base, swap(block, 1e9), minRaw); err == nil {
+			t.Fatal("expected probe error")
+		} else {
+			s.recordProbeFailure(swap(block, 1e9), err)
+		}
+	}
+	if got := s.probeFailures[addr]; got != curveProbeWarnAfter+1 {
+		t.Fatalf("failures = %d, want %d", got, curveProbeWarnAfter+1)
+	}
+	fail = false
+	if _, _, err := s.spotProbe(context.Background(), base, swap(200, 1e9), minRaw); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.probeFailures[addr]; got != 0 {
+		t.Fatalf("failures after success = %d, want 0", got)
+	}
+}
+
+func TestIsDefiniteCallFailure(t *testing.T) {
+	testCases := []struct {
+		name     string
+		err      error
+		expected bool
+	}{
+		{"revert", errors.New("execution reverted"), true},
+		{"no code", bind.ErrNoCode, true},
+		{"empty return data", errors.New("abi: attempting to unmarshall an empty string while arguments are expected"), true},
+		{"timeout", context.DeadlineExceeded, false},
+		{"connection", errors.New("dial tcp: connection refused"), false},
+		{"rate limit", errors.New("429 Too Many Requests"), false},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isDefiniteCallFailure(tc.err); got != tc.expected {
+				t.Errorf("got %v, want %v", got, tc.expected)
 			}
 		})
 	}

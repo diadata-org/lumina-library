@@ -257,6 +257,10 @@ func TestProcessOneSwapSanityChecks(t *testing.T) {
 	lock := &sync.RWMutex{}
 	tradesChan := make(chan models.Trade, 10)
 
+	removedSwap := func(sw *UniswapV3Pair.UniswapV3PairSwap) *UniswapV3Pair.UniswapV3PairSwap {
+		sw.Raw.Removed = true
+		return sw
+	}
 	mkSwap := func(amount0, amount1 *big.Int, postPrice float64) *UniswapV3Pair.UniswapV3PairSwap {
 		return &UniswapV3Pair.UniswapV3PairSwap{
 			Amount0:      amount0,
@@ -281,11 +285,28 @@ func TestProcessOneSwapSanityChecks(t *testing.T) {
 		{"high impact swap", mkSwap(pow10Int(18), big.NewInt(-2000e6), 1500), false},
 		// Pre-swap price is now 1500 (post price of the dropped swap).
 		{"swap after impact", mkSwap(pow10Int(18), big.NewInt(-1495e6), 1500), true},
+		// Reorged log: skipped, and its price must not enter the tracker.
+		{"reorged log", removedSwap(mkSwap(pow10Int(18), big.NewInt(-1495e6), 1000)), false},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			before := s.prices.last[addr]
+			delete(base.lastTradeTimeMap, addr)
 			s.processOneSwap(base, pair, addr, tc.swap, tradesChan, lock)
+
+			// Invariant: every non-reorged swap, dropped or not, becomes the next reference.
+			wantTracked := tc.swap.SqrtPriceX96
+			if tc.swap.Raw.Removed {
+				wantTracked = before
+			}
+			if got := s.prices.last[addr]; got == nil || got.Cmp(wantTracked) != 0 {
+				t.Errorf("tracked price = %v, want %v", got, wantTracked)
+			}
+			// Every event, including dropped ones, refreshes the watchdog's liveness timestamp.
+			if _, ok := base.lastTradeTimeMap[addr]; !ok {
+				t.Errorf("liveness timestamp not updated")
+			}
 			select {
 			case trade := <-tradesChan:
 				if !tc.wantTrade {

@@ -175,6 +175,10 @@ func (h *uniswapV4Hooks) StartStream(
 	log.Infof("%s - subscribe to %s with pair %s ",
 		h.ExchangeName(), pair.PoolHex, pair.Token0.Symbol+"-"+pair.Token1.Symbol)
 
+	// A (re)subscription may follow a gap with missed swaps, so the last known pool price
+	// is no valid pre-swap reference anymore.
+	s.prices.remove(addrKey)
+
 	sink, sub, err := s.GetSwapsChannel(ctx, base, pair)
 	if err != nil {
 		log.Errorf("%s - error fetching swaps channel for %s (poolId=%s): %v", h.ExchangeName(), addrKey.Hex(), pair.PoolHex, err)
@@ -197,7 +201,12 @@ func (h *uniswapV4Hooks) StartStream(
 					log.Debugf("%s - swaps channel closed for %s", h.ExchangeName(), addrKey.Hex())
 					return
 				}
-				if rawSwap.Raw.Removed { // log reverted by a chain reorg
+				// Any event proves the subscription is alive, including swaps dropped below.
+				base.UpdateLastTradeTime(addrKey, time.Now(), lock)
+
+				if rawSwap.Raw.Removed {
+					// Log reverted by a chain reorg. The tracker still holds the post-swap price of
+					// the orphaned swap, so the next swap may be checked against a slightly wrong reference.
 					continue
 				}
 
@@ -221,6 +230,10 @@ func (h *uniswapV4Hooks) StartStream(
 
 				if prevSqrtPriceX96 != nil {
 					prePrice := sqrtPriceX96ToPrice(prevSqrtPriceX96, pair.Token0.Decimals, pair.Token1.Decimals)
+					// The event is emitted inside the pool swap, before afterSwap hook deltas are
+					// applied: its amounts are the pool's own amounts, consistent with sqrtPriceX96
+					// and the swap fee it reports (LP fee incl. overrides, plus protocol fee).
+					// Fees charged by hooks on top are not part of these amounts.
 					fee := feeToFraction(rawSwap.Fee)
 					if deviation, ok := checkPriceDeviation(price, prePrice, fee, maxPriceDeviation); !ok {
 						log.Warnf("%s - skip swap deviating from pool price: price=%v, pre-swap pool price=%v, deviation=%.4f, fee=%v, poolId=%s, tx=%s",
@@ -238,8 +251,6 @@ func (h *uniswapV4Hooks) StartStream(
 					base.exchange.Name,
 					base.exchange.Blockchain,
 				)
-
-				base.UpdateLastTradeTime(addrKey, t.Time, lock)
 
 				switch pair.Order {
 				case 0:
