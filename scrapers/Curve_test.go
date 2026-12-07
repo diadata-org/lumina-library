@@ -1,8 +1,11 @@
 package scrapers
 
 import (
+	"context"
+	"errors"
 	"math"
 	"math/big"
+	"sync"
 	"testing"
 	"time"
 
@@ -328,5 +331,146 @@ func TestExtractSwapData_UnknownType(t *testing.T) {
 	_, err := s.extractSwapData(struct{}{})
 	if err == nil {
 		t.Fatalf("extractSwapData(struct{}) expected error, got nil")
+	}
+}
+
+func TestCurveProbeAmount(t *testing.T) {
+	minRaw := big.NewInt(10_000)
+	testCases := []struct {
+		name     string
+		sold     *big.Int
+		bought   *big.Int
+		expected *big.Int
+	}{
+		// 1000 USDT -> USDC: 1/1000 of the swap.
+		{"large swap", big.NewInt(1000e6), big.NewInt(999e6), big.NewInt(1e6)},
+		// bought side limits the divisor to bought/minRaw = 5.
+		{"small bought side", pow10Int(20), big.NewInt(50_000), new(big.Int).Quo(pow10Int(20), big.NewInt(5))},
+		// both sides at the threshold: probe equals the swap.
+		{"at threshold", big.NewInt(10_000), big.NewInt(10_000), big.NewInt(10_000)},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := curveProbeAmount(tc.sold, tc.bought, minRaw); got.Cmp(tc.expected) != 0 {
+				t.Errorf("got %v, want %v", got, tc.expected)
+			}
+		})
+	}
+	// minRaw of zero must not divide by zero.
+	if got := curveProbeAmount(big.NewInt(1000), big.NewInt(1000), big.NewInt(0)); got.Cmp(big.NewInt(1)) != 0 {
+		t.Errorf("minRaw=0: got %v, want 1", got)
+	}
+}
+
+func TestCurveSpotDeviation(t *testing.T) {
+	testCases := []struct {
+		name                string
+		sold, bought        *big.Int
+		dx, dy              *big.Int
+		expected, tolerance float64
+	}{
+		{"exec equals spot", big.NewInt(1000e6), big.NewInt(999e6), big.NewInt(1e6), big.NewInt(999_000), 0, 1e-12},
+		{"exec 10% worse", big.NewInt(1000e6), big.NewInt(900e6), big.NewInt(1e6), big.NewInt(1e6), 1.0/0.9 - 1, 1e-12},
+		{"different decimals cancel", pow10Int(18), big.NewInt(3000e6), pow10Int(15), big.NewInt(3e6), 0, 1e-12},
+		{"zero dy", big.NewInt(1000), big.NewInt(1000), big.NewInt(1), big.NewInt(0), math.Inf(1), 0},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := curveSpotDeviation(tc.sold, tc.bought, tc.dx, tc.dy)
+			if math.IsInf(tc.expected, 1) {
+				if !math.IsInf(got, 1) {
+					t.Errorf("got %v, want +Inf", got)
+				}
+				return
+			}
+			if math.Abs(got-tc.expected) > tc.tolerance {
+				t.Errorf("got %v, want %v", got, tc.expected)
+			}
+		})
+	}
+}
+
+func TestHandleRawSwapSanityChecks(t *testing.T) {
+	addr := common.HexToAddress("0x0000000000000000000000000000000000000c01")
+	// USDT (index 0) sold for USDC (index 1), both 6 decimals.
+	pair := CurvePair{
+		InAsset:  models.Asset{Symbol: "USDT", Decimals: 6},
+		OutAsset: models.Asset{Symbol: "USDC", Decimals: 6},
+		InIndex:  0,
+		OutIndex: 1,
+		Address:  addr,
+	}
+	base := &BaseDEXScraper{
+		exchange:         models.Exchange{Name: CURVE_EXCHANGE, Blockchain: "Ethereum"},
+		lastTradeTimeMap: make(map[common.Address]time.Time),
+	}
+	lock := &sync.RWMutex{}
+
+	// Spot: 1 USDT -> 0.9996 USDC, at the block before the swap.
+	spot := func(ctx context.Context, kind curveSwapKind, pool common.Address, i, j int, dx *big.Int, block uint64) (*big.Int, error) {
+		if block != 100 || i != 0 || j != 1 || pool != addr {
+			return nil, errors.New("unexpected probe arguments")
+		}
+		dy := new(big.Int).Mul(dx, big.NewInt(9996))
+		return dy.Quo(dy, big.NewInt(10_000)), nil
+	}
+	failing := func(context.Context, curveSwapKind, common.Address, int, int, *big.Int, uint64) (*big.Int, error) {
+		return nil, errors.New("rpc down")
+	}
+
+	exchange := func(sold, bought int64) curvepool.CurvepoolTokenExchange {
+		return curvepool.CurvepoolTokenExchange{
+			SoldId: big.NewInt(0), BoughtId: big.NewInt(1),
+			TokensSold: big.NewInt(sold), TokensBought: big.NewInt(bought),
+			Raw: types.Log{Address: addr, BlockNumber: 100},
+		}
+	}
+	removed := exchange(1000e6, 999e6)
+	removed.Raw.Removed = true
+	underlying := curvepool.CurvepoolTokenExchangeUnderlying{
+		SoldId: big.NewInt(0), BoughtId: big.NewInt(1),
+		TokensSold: big.NewInt(1000e6), TokensBought: big.NewInt(999e6),
+		Raw: types.Log{Address: addr, BlockNumber: 100},
+	}
+	matchingPair := pair
+	matchingPair.UnderlyingMatches = true
+
+	testCases := []struct {
+		name      string
+		pair      CurvePair
+		getDy     curveGetDyFunc
+		ev        interface{}
+		wantTrade bool
+	}{
+		{"regular swap", pair, spot, exchange(1000e6, 999e6), true},
+		{"high impact swap", pair, spot, exchange(1000e6, 900e6), false},
+		{"probe fails open", pair, failing, exchange(1000e6, 900e6), true},
+		{"dust swap", pair, spot, exchange(1000, 999), false},
+		{"reorged log", pair, spot, removed, false},
+		{"underlying, coins differ", pair, spot, underlying, false},
+		{"underlying, coins match", matchingPair, spot, underlying, true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &CurveScraper{
+				poolMap:    map[common.Address][]CurvePair{addr: {tc.pair}},
+				exchange:   CURVE_EXCHANGE,
+				blockchain: "Ethereum",
+				getDy:      tc.getDy,
+			}
+			tradesChan := make(chan models.Trade, 1)
+			s.handleRawSwap(context.Background(), tc.ev, base, addr, lock, tradesChan)
+			select {
+			case trade := <-tradesChan:
+				if !tc.wantTrade {
+					t.Errorf("unexpected trade with price %v", trade.Price)
+				}
+			default:
+				if tc.wantTrade {
+					t.Errorf("expected a trade, got none")
+				}
+			}
+		})
 	}
 }

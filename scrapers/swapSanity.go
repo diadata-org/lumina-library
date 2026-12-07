@@ -27,6 +27,10 @@ import (
 //     more than fee + DEX_SWAP_MAX_PRICE_DEVIATION are dropped. This guards against
 //     high-impact swaps (e.g. flash loan manipulation) as well as data errors
 //     (decimals, token order). The first swap seen on a pool cannot be checked.
+//     Curve emits no pool price, so the Curve scraper instead probes get_dy with a small
+//     amount at the block before the swap (see curveProbeAmount/curveSpotDeviation). As
+//     get_dy includes the fee, the same DEX_SWAP_MAX_PRICE_DEVIATION applies without a
+//     fee allowance.
 
 const (
 	defaultMinRawAmount      = 10_000
