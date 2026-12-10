@@ -59,10 +59,12 @@ type curveProbeKey struct {
 	i, j int
 }
 
-// curveProbeEntry caches a probe result for one block.
+// curveProbeEntry caches a probe result for one block. A failed probe is cached as well
+// (err != nil), so that later swaps of the same block don't repeat the failing call.
 type curveProbeEntry struct {
 	block  uint64
 	dx, dy *big.Int
+	err    error
 }
 
 type CurveSwap struct {
@@ -85,6 +87,8 @@ type CurveScraper struct {
 	probeMu       sync.Mutex
 	probeCache    map[curveProbeKey]curveProbeEntry // latest probe per direction; all swaps of a block share it
 	probeFailures map[common.Address]int            // consecutive probe failures per pool
+	probeRetryAt  map[common.Address]time.Time      // no probes for a pool before this time (backoff after failures)
+	now           func() time.Time                  // clock; nil means time.Now
 }
 
 type curveHooks struct {
@@ -747,8 +751,9 @@ func (s *CurveScraper) handleRawSwap(
 
 	// Compare the execution price with the pool's spot price before the swap's block.
 	// Fail open: an unavailable reference price must not stop the feed.
+	// Probe failures are logged (and backed off) inside spotProbe.
 	if dx, dy, err := s.spotProbe(ctx, base, swapData, minRawAmount); err != nil {
-		s.recordProbeFailure(swapData, err)
+		log.Tracef("Curve - no spot price, skipping deviation check, pool=%s, tx=%s: %v", swapData.addr.Hex(), swapData.swapID, err)
 	} else if deviation := curveSpotDeviation(swapData.sold, swapData.bought, dx, dy); deviation > maxPriceDeviation {
 		log.Warnf("Curve - skip swap deviating from pool spot price: deviation=%.4f, sold=%v, bought=%v, probe dx=%v dy=%v, pool=%s, tx=%s",
 			deviation, swapData.sold, swapData.bought, dx, dy, swapData.addr.Hex(), swapData.swapID)
@@ -938,6 +943,30 @@ const curveProbeTimeout = 2 * time.Second
 // match its event kind fails on every swap.
 const curveProbeWarnAfter = 3
 
+// After a failed probe, a pool is not probed again for a cooldown that doubles with each
+// consecutive failure, from curveProbeCooldownMin up to curveProbeCooldownMax. During an RPC
+// outage this keeps swaps from each blocking the pool's event loop for curveProbeTimeout,
+// and a pool whose get_dy never works costs one call per curveProbeCooldownMax.
+const (
+	curveProbeCooldownMin = 5 * time.Second
+	curveProbeCooldownMax = 5 * time.Minute
+)
+
+// errCurveProbeSkipped means no probe was attempted because of a recent failure.
+var errCurveProbeSkipped = errors.New("spot price probe skipped after recent failure")
+
+// curveProbeCooldown returns the backoff after the given number of consecutive failures.
+func curveProbeCooldown(failures int) time.Duration {
+	d := curveProbeCooldownMin
+	for k := 1; k < failures && d < curveProbeCooldownMax; k++ {
+		d *= 2
+	}
+	if d > curveProbeCooldownMax {
+		d = curveProbeCooldownMax
+	}
+	return d
+}
+
 // curveProbeAmount returns the sold-side amount used to probe the pool's spot price: a
 // fraction of the swap (at most 1/curveProbeMaxDivisor), so the probe has negligible price
 // impact, but large enough that both sides stay at least minRaw and the probe itself is not
@@ -977,52 +1006,67 @@ func curveSpotDeviation(sold, bought, dx, dy *big.Int) float64 {
 // swap's block. Results are cached per direction and block, so all swaps of one block cost a
 // single RPC call. Note that later swaps of a block are thus compared with the state before
 // the block, including the impact of earlier swaps in the same block.
+//
+// Failures are cached for the block too, and put the pool into a backoff (see
+// curveProbeCooldown) during which errCurveProbeSkipped is returned without an RPC call.
 func (s *CurveScraper) spotProbe(ctx context.Context, base *BaseDEXScraper, swap rawSwapData, minRaw *big.Int) (dx, dy *big.Int, err error) {
 	key := curveProbeKey{pool: swap.addr, kind: swap.kind, i: swap.soldID, j: swap.boughtID}
+	now := time.Now()
+	if s.now != nil {
+		now = s.now()
+	}
 
 	s.probeMu.Lock()
-	entry, ok := s.probeCache[key]
+	entry, cached := s.probeCache[key]
+	retryAt := s.probeRetryAt[swap.addr]
 	s.probeMu.Unlock()
-	if ok && swap.blockNumber > 0 && entry.block == swap.blockNumber {
+	if cached && swap.blockNumber > 0 && entry.block == swap.blockNumber {
+		if entry.err != nil {
+			return nil, nil, errCurveProbeSkipped
+		}
 		return entry.dx, entry.dy, nil
+	}
+	if now.Before(retryAt) {
+		return nil, nil, errCurveProbeSkipped
 	}
 
 	dx = curveProbeAmount(swap.sold, swap.bought, minRaw)
 	dy, err = s.probeDy(ctx, base, swap, dx)
+
+	s.probeMu.Lock()
+	if s.probeCache == nil {
+		s.probeCache = make(map[curveProbeKey]curveProbeEntry)
+		s.probeFailures = make(map[common.Address]int)
+		s.probeRetryAt = make(map[common.Address]time.Time)
+	}
 	if err != nil {
+		s.probeCache[key] = curveProbeEntry{block: swap.blockNumber, err: err}
+		s.probeFailures[swap.addr]++
+		n := s.probeFailures[swap.addr]
+		cooldown := curveProbeCooldown(n)
+		s.probeRetryAt[swap.addr] = now.Add(cooldown)
+		s.probeMu.Unlock()
+
+		if n == curveProbeWarnAfter {
+			log.Warnf("Curve - spot price probe for pool %s failed %d times in a row, skipping deviation checks with backoff; further failures are logged at DEBUG: %v",
+				swap.addr.Hex(), n, err)
+		} else {
+			log.Debugf("Curve - spot price probe failed (%d in a row), skipping deviation checks for %v, pool=%s, tx=%s: %v",
+				n, cooldown, swap.addr.Hex(), swap.swapID, err)
+		}
 		return nil, nil, err
 	}
 
-	s.probeMu.Lock()
-	defer s.probeMu.Unlock()
-	if s.probeCache == nil {
-		s.probeCache = make(map[curveProbeKey]curveProbeEntry)
-	}
 	s.probeCache[key] = curveProbeEntry{block: swap.blockNumber, dx: dx, dy: dy}
-	if n := s.probeFailures[swap.addr]; n >= curveProbeWarnAfter {
-		log.Infof("Curve - spot price probe for pool %s works again after %d failures", swap.addr.Hex(), n)
-	}
-	delete(s.probeFailures, swap.addr)
-	return dx, dy, nil
-}
-
-// recordProbeFailure counts a failed probe and logs it, at WARN only once per failure streak.
-func (s *CurveScraper) recordProbeFailure(swap rawSwapData, err error) {
-	s.probeMu.Lock()
-	if s.probeFailures == nil {
-		s.probeFailures = make(map[common.Address]int)
-	}
-	s.probeFailures[swap.addr]++
 	n := s.probeFailures[swap.addr]
+	delete(s.probeFailures, swap.addr)
+	delete(s.probeRetryAt, swap.addr)
 	s.probeMu.Unlock()
 
-	if n == curveProbeWarnAfter {
-		log.Warnf("Curve - spot price probe for pool %s failed %d times in a row, skipping deviation checks; further failures are logged at DEBUG: %v",
-			swap.addr.Hex(), n, err)
-		return
+	if n >= curveProbeWarnAfter {
+		log.Infof("Curve - spot price probe for pool %s works again after %d failures", swap.addr.Hex(), n)
 	}
-	log.Debugf("Curve - spot price probe failed (%d in a row), skipping deviation check, pool=%s, tx=%s: %v",
-		n, swap.addr.Hex(), swap.swapID, err)
+	return dx, dy, nil
 }
 
 // probeDy queries get_dy (or get_dy_underlying) for the swap's direction at the state before

@@ -538,24 +538,68 @@ func TestCurveSpotProbeCacheAndFailures(t *testing.T) {
 		t.Fatalf("new block: got %d calls, want 2", calls)
 	}
 
-	// Failures are counted per pool and reset by the next successful probe.
+	// A failure is cached for its block and starts a backoff: no further calls until it expires.
+	clock := time.Unix(1_000_000, 0)
+	s.now = func() time.Time { return clock }
 	fail = true
-	for block := uint64(102); block < 102+curveProbeWarnAfter+1; block++ {
-		if _, _, err := s.spotProbe(context.Background(), base, swap(block, 1e9), minRaw); err == nil {
-			t.Fatal("expected probe error")
-		} else {
-			s.recordProbeFailure(swap(block, 1e9), err)
-		}
+	calls = 0
+	if _, _, err := s.spotProbe(context.Background(), base, swap(102, 1e9), minRaw); err == nil || errors.Is(err, errCurveProbeSkipped) {
+		t.Fatalf("first failure: got %v, want the RPC error", err)
 	}
-	if got := s.probeFailures[addr]; got != curveProbeWarnAfter+1 {
-		t.Fatalf("failures = %d, want %d", got, curveProbeWarnAfter+1)
+	if _, _, err := s.spotProbe(context.Background(), base, swap(102, 5e8), minRaw); !errors.Is(err, errCurveProbeSkipped) {
+		t.Fatalf("same block after failure: got %v, want errCurveProbeSkipped", err)
 	}
+	if _, _, err := s.spotProbe(context.Background(), base, swap(103, 1e9), minRaw); !errors.Is(err, errCurveProbeSkipped) {
+		t.Fatalf("during cooldown: got %v, want errCurveProbeSkipped", err)
+	}
+	if calls != 1 {
+		t.Fatalf("calls during outage = %d, want 1", calls)
+	}
+
+	// After the cooldown, the next probe is attempted; another failure doubles the cooldown.
+	clock = clock.Add(curveProbeCooldownMin)
+	if _, _, err := s.spotProbe(context.Background(), base, swap(104, 1e9), minRaw); err == nil || errors.Is(err, errCurveProbeSkipped) {
+		t.Fatalf("after cooldown: got %v, want the RPC error", err)
+	}
+	if calls != 2 {
+		t.Fatalf("calls after cooldown = %d, want 2", calls)
+	}
+	if got, want := s.probeRetryAt[addr], clock.Add(2*curveProbeCooldownMin); !got.Equal(want) {
+		t.Fatalf("retry at %v, want %v", got, want)
+	}
+	if got := s.probeFailures[addr]; got != 2 {
+		t.Fatalf("failures = %d, want 2", got)
+	}
+
+	// A successful probe after the cooldown resets failures and backoff.
+	clock = clock.Add(2 * curveProbeCooldownMin)
 	fail = false
 	if _, _, err := s.spotProbe(context.Background(), base, swap(200, 1e9), minRaw); err != nil {
 		t.Fatal(err)
 	}
 	if got := s.probeFailures[addr]; got != 0 {
 		t.Fatalf("failures after success = %d, want 0", got)
+	}
+	if _, ok := s.probeRetryAt[addr]; ok {
+		t.Fatal("backoff not cleared after success")
+	}
+}
+
+func TestCurveProbeCooldown(t *testing.T) {
+	testCases := []struct {
+		failures int
+		expected time.Duration
+	}{
+		{1, curveProbeCooldownMin},
+		{2, 2 * curveProbeCooldownMin},
+		{3, 4 * curveProbeCooldownMin},
+		{10, curveProbeCooldownMax},
+		{1000, curveProbeCooldownMax},
+	}
+	for _, tc := range testCases {
+		if got := curveProbeCooldown(tc.failures); got != tc.expected {
+			t.Errorf("curveProbeCooldown(%d) = %v, want %v", tc.failures, got, tc.expected)
+		}
 	}
 }
 
