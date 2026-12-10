@@ -515,6 +515,7 @@ func TestCurveSpotProbeCacheAndFailures(t *testing.T) {
 	swap := func(block uint64, sold int64) rawSwapData {
 		return rawSwapData{addr: addr, soldID: 0, boughtID: 1, sold: big.NewInt(sold), bought: big.NewInt(sold), blockNumber: block}
 	}
+	key := curveProbeKey{pool: addr, kind: curveKindPool, i: 0, j: 1}
 
 	// Two swaps in the same block share one probe, even with different sizes.
 	if _, _, err := s.spotProbe(context.Background(), base, swap(100, 1e9), minRaw); err != nil {
@@ -557,48 +558,48 @@ func TestCurveSpotProbeCacheAndFailures(t *testing.T) {
 	}
 
 	// After the cooldown, the next probe is attempted; another failure doubles the cooldown.
-	clock = clock.Add(curveProbeCooldownMin)
+	clock = clock.Add(curveRetryCooldownMin)
 	if _, _, err := s.spotProbe(context.Background(), base, swap(104, 1e9), minRaw); err == nil || errors.Is(err, errCurveProbeSkipped) {
 		t.Fatalf("after cooldown: got %v, want the RPC error", err)
 	}
 	if calls != 2 {
 		t.Fatalf("calls after cooldown = %d, want 2", calls)
 	}
-	if got, want := s.probeRetryAt[addr], clock.Add(2*curveProbeCooldownMin); !got.Equal(want) {
+	if got, want := s.probeRetryAt[key], clock.Add(2*curveRetryCooldownMin); !got.Equal(want) {
 		t.Fatalf("retry at %v, want %v", got, want)
 	}
-	if got := s.probeFailures[addr]; got != 2 {
+	if got := s.probeFailures[key]; got != 2 {
 		t.Fatalf("failures = %d, want 2", got)
 	}
 
 	// A successful probe after the cooldown resets failures and backoff.
-	clock = clock.Add(2 * curveProbeCooldownMin)
+	clock = clock.Add(2 * curveRetryCooldownMin)
 	fail = false
 	if _, _, err := s.spotProbe(context.Background(), base, swap(200, 1e9), minRaw); err != nil {
 		t.Fatal(err)
 	}
-	if got := s.probeFailures[addr]; got != 0 {
+	if got := s.probeFailures[key]; got != 0 {
 		t.Fatalf("failures after success = %d, want 0", got)
 	}
-	if _, ok := s.probeRetryAt[addr]; ok {
+	if _, ok := s.probeRetryAt[key]; ok {
 		t.Fatal("backoff not cleared after success")
 	}
 }
 
-func TestCurveProbeCooldown(t *testing.T) {
+func TestCurveRetryCooldown(t *testing.T) {
 	testCases := []struct {
 		failures int
 		expected time.Duration
 	}{
-		{1, curveProbeCooldownMin},
-		{2, 2 * curveProbeCooldownMin},
-		{3, 4 * curveProbeCooldownMin},
-		{10, curveProbeCooldownMax},
-		{1000, curveProbeCooldownMax},
+		{1, curveRetryCooldownMin},
+		{2, 2 * curveRetryCooldownMin},
+		{3, 4 * curveRetryCooldownMin},
+		{10, curveRetryCooldownMax},
+		{1000, curveRetryCooldownMax},
 	}
 	for _, tc := range testCases {
-		if got := curveProbeCooldown(tc.failures); got != tc.expected {
-			t.Errorf("curveProbeCooldown(%d) = %v, want %v", tc.failures, got, tc.expected)
+		if got := curveRetryCooldown(tc.failures); got != tc.expected {
+			t.Errorf("curveRetryCooldown(%d) = %v, want %v", tc.failures, got, tc.expected)
 		}
 	}
 }
@@ -622,5 +623,156 @@ func TestIsDefiniteCallFailure(t *testing.T) {
 				t.Errorf("got %v, want %v", got, tc.expected)
 			}
 		})
+	}
+}
+
+func TestSetUnderlyingStateCopyOnWrite(t *testing.T) {
+	addr := common.HexToAddress("0x0000000000000000000000000000000000000c03")
+	lock := &sync.RWMutex{}
+	s := &CurveScraper{poolMap: map[common.Address][]CurvePair{addr: {
+		{Address: addr, InIndex: 0, OutIndex: 1},
+		{Address: addr, InIndex: 1, OutIndex: 0},
+	}}}
+
+	lock.RLock()
+	snapshot := s.poolMap[addr]
+	lock.RUnlock()
+
+	// Concurrent readers iterate their snapshot after releasing the lock.
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 1000 {
+				for _, p := range snapshot {
+					_ = p.Underlying
+				}
+			}
+		}()
+	}
+	s.setUnderlyingState(addr, 1, 0, underlyingMatch, lock)
+	wg.Wait()
+
+	if snapshot[0].Underlying != underlyingUnknown {
+		t.Errorf("snapshot was modified in place: %v", snapshot[0].Underlying)
+	}
+	got := s.poolMap[addr]
+	if got[0].Underlying != underlyingMatch || got[1].Underlying != underlyingUnknown {
+		t.Errorf("published states = %v, %v, want match, unknown", got[0].Underlying, got[1].Underlying)
+	}
+}
+
+func TestResolveUnderlyingTimeoutAndBackoff(t *testing.T) {
+	pool := common.HexToAddress("0x0000000000000000000000000000000000000c04")
+	other := common.HexToAddress("0x0000000000000000000000000000000000000c05")
+	coin0 := common.HexToAddress("0x00000000000000000000000000000000000000a0")
+	coin1 := common.HexToAddress("0x00000000000000000000000000000000000000a1")
+
+	clock := time.Unix(1_000_000, 0)
+	calls := 0
+	fail := true
+	s := &CurveScraper{
+		now: func() time.Time { return clock },
+		underlying: func(ctx context.Context, _ common.Address, _ int, _ common.Address) (bool, error) {
+			calls++
+			// The check blocks the pool's event loop, so it must always be bounded.
+			deadline, ok := ctx.Deadline()
+			if !ok || time.Until(deadline) > curveCallTimeout {
+				t.Errorf("underlying check without deadline of at most %v", curveCallTimeout)
+			}
+			if fail {
+				return false, errors.New("connection reset")
+			}
+			return true, nil
+		},
+	}
+	resolve := func(p common.Address) curveUnderlyingState {
+		return s.resolveUnderlying(context.Background(), nil, p, 1, 0, coin1, coin0)
+	}
+
+	// A transport error leaves the pair undecided and starts a backoff.
+	if got := resolve(pool); got != underlyingUnknown {
+		t.Fatalf("first failure: got %v, want unknown", got)
+	}
+	if got := resolve(pool); got != underlyingUnknown || calls != 1 {
+		t.Fatalf("during cooldown: got %v with %d calls, want unknown with 1 call", got, calls)
+	}
+
+	// The backoff is per pair: another pool is still checked.
+	fail = false
+	if got := resolve(other); got != underlyingMatch || calls != 3 {
+		t.Fatalf("other pool: got %v with %d calls, want match with 3 calls", got, calls)
+	}
+
+	// After the cooldown it is retried; another failure doubles the cooldown.
+	fail = true
+	clock = clock.Add(curveRetryCooldownMin)
+	if got := resolve(pool); got != underlyingUnknown || calls != 4 {
+		t.Fatalf("after cooldown: got %v with %d calls, want unknown with 4 calls", got, calls)
+	}
+	key := curveUnderlyingKey{pool: pool, outIdx: 1, inIdx: 0}
+	if got, want := s.underlyingRetryAt[key], clock.Add(2*curveRetryCooldownMin); !got.Equal(want) {
+		t.Fatalf("retry at %v, want %v", got, want)
+	}
+
+	// A decided result clears failures and backoff.
+	fail = false
+	clock = clock.Add(2 * curveRetryCooldownMin)
+	if got := resolve(pool); got != underlyingMatch {
+		t.Fatalf("after recovery: got %v, want match", got)
+	}
+	if _, ok := s.underlyingRetryAt[key]; ok || s.underlyingFailures[key] != 0 {
+		t.Fatal("failures/backoff not cleared after a decided result")
+	}
+}
+
+func TestCurveSpotProbeFailuresPerDirection(t *testing.T) {
+	addr := common.HexToAddress("0x0000000000000000000000000000000000000c06")
+	base := &BaseDEXScraper{lastTradeTimeMap: make(map[common.Address]time.Time)}
+	minRaw := big.NewInt(10_000)
+
+	clock := time.Unix(1_000_000, 0)
+	calls := map[curveSwapKind]int{}
+	// get_dy works, get_dy_underlying always reverts.
+	s := &CurveScraper{
+		now: func() time.Time { return clock },
+		getDy: func(_ context.Context, kind curveSwapKind, _ common.Address, _, _ int, dx *big.Int, _ uint64) (*big.Int, error) {
+			calls[kind]++
+			if kind == curveKindUnderlying {
+				return nil, errors.New("execution reverted")
+			}
+			return new(big.Int).Set(dx), nil
+		},
+	}
+	swap := func(kind curveSwapKind, block uint64) rawSwapData {
+		return rawSwapData{addr: addr, soldID: 0, boughtID: 1, sold: big.NewInt(1e9), bought: big.NewInt(1e9), kind: kind, blockNumber: block}
+	}
+	underlyingKey := curveProbeKey{pool: addr, kind: curveKindUnderlying, i: 0, j: 1}
+
+	for block := uint64(100); block < 100+curveProbeWarnAfter; block++ {
+		// Each underlying failure must not put the regular direction into a cooldown ...
+		if _, _, err := s.spotProbe(context.Background(), base, swap(curveKindUnderlying, block), minRaw); err == nil {
+			t.Fatalf("block %d: underlying probe succeeded, want error", block)
+		}
+		if _, _, err := s.spotProbe(context.Background(), base, swap(curveKindPool, block), minRaw); err != nil {
+			t.Fatalf("block %d: regular probe skipped after underlying failure: %v", block, err)
+		}
+		// ... and the regular successes must not reset the underlying failure streak.
+		if got, want := s.probeFailures[underlyingKey], int(block-99); got != want {
+			t.Fatalf("block %d: underlying failures = %d, want %d", block, got, want)
+		}
+		clock = clock.Add(curveRetryCooldown(s.probeFailures[underlyingKey]))
+	}
+	if calls[curveKindPool] != curveProbeWarnAfter || calls[curveKindUnderlying] != curveProbeWarnAfter {
+		t.Fatalf("calls = %v, want %d per kind", calls, curveProbeWarnAfter)
+	}
+	// The underlying backoff kept growing: the loop advanced the clock by exactly the cooldown
+	// after the last failure, which ends where the retry time points.
+	if got := s.probeRetryAt[underlyingKey]; !got.Equal(clock) {
+		t.Fatalf("underlying retry at %v, want %v", got, clock)
+	}
+	if got := curveRetryCooldown(curveProbeWarnAfter); got != 4*curveRetryCooldownMin {
+		t.Fatalf("cooldown after %d failures = %v, want %v", curveProbeWarnAfter, got, 4*curveRetryCooldownMin)
 	}
 }

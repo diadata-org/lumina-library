@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -53,10 +54,22 @@ type curveGetDyFunc func(ctx context.Context, kind curveSwapKind, pool common.Ad
 type curveUnderlyingFunc func(ctx context.Context, pool common.Address, idx int, coin common.Address) (bool, error)
 
 // curveProbeKey identifies a spot price probe: one pool direction, per get_dy variant.
+// Results, failures and backoff are all tracked per key, so a direction or get_dy variant
+// that fails (e.g. get_dy_underlying reverting) doesn't affect the pool's other directions.
 type curveProbeKey struct {
 	pool common.Address
 	kind curveSwapKind
 	i, j int
+}
+
+func (k curveProbeKey) String() string {
+	return fmt.Sprintf("pool %s (kind %d, %d->%d)", k.pool.Hex(), k.kind, k.i, k.j)
+}
+
+// curveUnderlyingKey identifies one pair's underlying coin check.
+type curveUnderlyingKey struct {
+	pool          common.Address
+	outIdx, inIdx int
 }
 
 // curveProbeEntry caches a probe result for one block. A failed probe is cached as well
@@ -86,9 +99,21 @@ type CurveScraper struct {
 
 	probeMu       sync.Mutex
 	probeCache    map[curveProbeKey]curveProbeEntry // latest probe per direction; all swaps of a block share it
-	probeFailures map[common.Address]int            // consecutive probe failures per pool
-	probeRetryAt  map[common.Address]time.Time      // no probes for a pool before this time (backoff after failures)
+	probeFailures map[curveProbeKey]int             // consecutive probe failures per direction
+	probeRetryAt  map[curveProbeKey]time.Time       // no probes for a direction before this time (backoff after failures)
 	now           func() time.Time                  // clock; nil means time.Now
+
+	underlyingMu       sync.Mutex
+	underlyingFailures map[curveUnderlyingKey]int       // consecutive failed (undecided) underlying checks per pair
+	underlyingRetryAt  map[curveUnderlyingKey]time.Time // no underlying check for a pair before this time
+}
+
+// clock returns the current time, from s.now if set.
+func (s *CurveScraper) clock() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
 }
 
 type curveHooks struct {
@@ -208,6 +233,10 @@ func (s *CurveScraper) buildCurvePair(
 }
 
 // resolveUnderlying compares underlying_coins with the pair's coins for both indices.
+// It is called when a pair is set up and, while the result is undecided, again on underlying
+// swaps. As those calls block the pool's event loop, they are bounded by curveCallTimeout, and
+// after an undecided result the pair is not checked again before a backoff expires (see
+// curveRetryCooldown). During the backoff, underlyingUnknown is returned without an RPC call.
 func (s *CurveScraper) resolveUnderlying(
 	ctx context.Context,
 	client *ethclient.Client,
@@ -215,6 +244,16 @@ func (s *CurveScraper) resolveUnderlying(
 	outIdx, inIdx int,
 	outCoin, inCoin common.Address,
 ) curveUnderlyingState {
+	key := curveUnderlyingKey{pool: pool, outIdx: outIdx, inIdx: inIdx}
+	now := s.clock()
+
+	s.underlyingMu.Lock()
+	retryAt := s.underlyingRetryAt[key]
+	s.underlyingMu.Unlock()
+	if now.Before(retryAt) {
+		return underlyingUnknown
+	}
+
 	check := s.underlying
 	if check == nil {
 		if client == nil {
@@ -224,20 +263,60 @@ func (s *CurveScraper) resolveUnderlying(
 			return underlyingCoinMatchesRPC(ctx, client, pool, idx, coin)
 		}
 	}
+
+	ctx, cancel := context.WithTimeout(ctx, curveCallTimeout)
+	defer cancel()
+
+	state, err := underlyingStateOf(ctx, check, pool, outIdx, inIdx, outCoin, inCoin)
+
+	s.underlyingMu.Lock()
+	if s.underlyingFailures == nil {
+		s.underlyingFailures = make(map[curveUnderlyingKey]int)
+		s.underlyingRetryAt = make(map[curveUnderlyingKey]time.Time)
+	}
+	if err != nil {
+		s.underlyingFailures[key]++
+		n := s.underlyingFailures[key]
+		cooldown := curveRetryCooldown(n)
+		s.underlyingRetryAt[key] = now.Add(cooldown)
+		s.underlyingMu.Unlock()
+
+		if n == 1 {
+			log.Warnf("Curve - could not check underlying coins of pool %s (%d,%d), underlying swaps are skipped until it succeeds; retrying with backoff, further failures are logged at DEBUG: %v",
+				pool.Hex(), outIdx, inIdx, err)
+		} else {
+			log.Debugf("Curve - underlying coin check failed (%d in a row), retrying in %v, pool=%s (%d,%d): %v",
+				n, cooldown, pool.Hex(), outIdx, inIdx, err)
+		}
+		return underlyingUnknown
+	}
+	delete(s.underlyingFailures, key)
+	delete(s.underlyingRetryAt, key)
+	s.underlyingMu.Unlock()
+	return state
+}
+
+// underlyingStateOf runs check for both indices. A non-nil error means undecided.
+func underlyingStateOf(
+	ctx context.Context,
+	check curveUnderlyingFunc,
+	pool common.Address,
+	outIdx, inIdx int,
+	outCoin, inCoin common.Address,
+) (curveUnderlyingState, error) {
 	for _, c := range []struct {
 		idx  int
 		coin common.Address
 	}{{outIdx, outCoin}, {inIdx, inCoin}} {
 		match, err := check(ctx, pool, c.idx, c.coin)
 		if err != nil {
-			log.Warnf("Curve - could not check underlying coin %d of pool %s, will retry on the next underlying swap: %v", c.idx, pool.Hex(), err)
-			return underlyingUnknown
+			return underlyingUnknown, fmt.Errorf("underlying_coins(%d): %w", c.idx, err)
 		}
 		if !match {
-			return underlyingMismatch
+			return underlyingMismatch, nil
 		}
 	}
-	return underlyingMatch
+	return underlyingMatch, nil
 }
 
 // underlyingCoinMatchesRPC reports whether underlying_coins(idx) of pool equals coin.
@@ -271,14 +350,25 @@ func isDefiniteCallFailure(err error) bool {
 }
 
 // setUnderlyingState stores the resolved underlying state of the pair (pool, outIdx, inIdx).
+//
+// Readers take a snapshot of the poolMap slice under RLock and iterate it after unlocking, so
+// elements of a published slice must never change. The update is therefore copy-on-write: a
+// modified copy replaces the slice under the lock, and existing snapshots stay untouched.
+// (Appending in the ensure functions is safe as is: it only writes beyond the length of any
+// existing snapshot.)
 func (s *CurveScraper) setUnderlyingState(pool common.Address, outIdx, inIdx int, state curveUnderlyingState, lock *sync.RWMutex) {
 	lock.Lock()
 	defer lock.Unlock()
-	pairs := s.poolMap[pool]
+	pairs := slices.Clone(s.poolMap[pool])
+	changed := false
 	for k := range pairs {
-		if pairs[k].OutIndex == outIdx && pairs[k].InIndex == inIdx {
+		if pairs[k].OutIndex == outIdx && pairs[k].InIndex == inIdx && pairs[k].Underlying != state {
 			pairs[k].Underlying = state
+			changed = true
 		}
+	}
+	if changed {
+		s.poolMap[pool] = pairs
 	}
 }
 
@@ -935,34 +1025,36 @@ func nativeAsset(chain string) models.Asset {
 // curveProbeMaxDivisor caps how much smaller than the swap the spot price probe is.
 const curveProbeMaxDivisor = 1000
 
-// curveProbeTimeout bounds the get_dy call. It is short, as the call blocks the pool's event loop.
-const curveProbeTimeout = 2 * time.Second
+// curveCallTimeout bounds blocking RPC calls made while processing a swap (get_dy probe,
+// underlying coin check). It is short, as such calls block the pool's event loop.
+const curveCallTimeout = 2 * time.Second
 
 // curveProbeWarnAfter is the number of consecutive probe failures of a pool after which a
 // single WARN is logged. Other failures are logged at DEBUG, as a pool whose get_dy doesn't
 // match its event kind fails on every swap.
 const curveProbeWarnAfter = 3
 
-// After a failed probe, a pool is not probed again for a cooldown that doubles with each
-// consecutive failure, from curveProbeCooldownMin up to curveProbeCooldownMax. During an RPC
-// outage this keeps swaps from each blocking the pool's event loop for curveProbeTimeout,
-// and a pool whose get_dy never works costs one call per curveProbeCooldownMax.
+// After a failed call (get_dy probe, underlying coin check), the call is not retried for a
+// cooldown that doubles with each consecutive failure, from curveRetryCooldownMin up to
+// curveRetryCooldownMax. During an RPC outage this keeps swaps from each blocking the pool's
+// event loop for curveCallTimeout, and a call that never works costs one attempt per
+// curveRetryCooldownMax.
 const (
-	curveProbeCooldownMin = 5 * time.Second
-	curveProbeCooldownMax = 5 * time.Minute
+	curveRetryCooldownMin = 5 * time.Second
+	curveRetryCooldownMax = 5 * time.Minute
 )
 
 // errCurveProbeSkipped means no probe was attempted because of a recent failure.
 var errCurveProbeSkipped = errors.New("spot price probe skipped after recent failure")
 
-// curveProbeCooldown returns the backoff after the given number of consecutive failures.
-func curveProbeCooldown(failures int) time.Duration {
-	d := curveProbeCooldownMin
-	for k := 1; k < failures && d < curveProbeCooldownMax; k++ {
+// curveRetryCooldown returns the backoff after the given number of consecutive failures.
+func curveRetryCooldown(failures int) time.Duration {
+	d := curveRetryCooldownMin
+	for k := 1; k < failures && d < curveRetryCooldownMax; k++ {
 		d *= 2
 	}
-	if d > curveProbeCooldownMax {
-		d = curveProbeCooldownMax
+	if d > curveRetryCooldownMax {
+		d = curveRetryCooldownMax
 	}
 	return d
 }
@@ -1007,18 +1099,16 @@ func curveSpotDeviation(sold, bought, dx, dy *big.Int) float64 {
 // single RPC call. Note that later swaps of a block are thus compared with the state before
 // the block, including the impact of earlier swaps in the same block.
 //
-// Failures are cached for the block too, and put the pool into a backoff (see
-// curveProbeCooldown) during which errCurveProbeSkipped is returned without an RPC call.
+// Failures are cached for the block too, and put the direction into a backoff (see
+// curveRetryCooldown) during which errCurveProbeSkipped is returned without an RPC call.
+// During a full RPC outage, each direction thus costs one timed-out call per cooldown.
 func (s *CurveScraper) spotProbe(ctx context.Context, base *BaseDEXScraper, swap rawSwapData, minRaw *big.Int) (dx, dy *big.Int, err error) {
 	key := curveProbeKey{pool: swap.addr, kind: swap.kind, i: swap.soldID, j: swap.boughtID}
-	now := time.Now()
-	if s.now != nil {
-		now = s.now()
-	}
+	now := s.clock()
 
 	s.probeMu.Lock()
 	entry, cached := s.probeCache[key]
-	retryAt := s.probeRetryAt[swap.addr]
+	retryAt := s.probeRetryAt[key]
 	s.probeMu.Unlock()
 	if cached && swap.blockNumber > 0 && entry.block == swap.blockNumber {
 		if entry.err != nil {
@@ -1036,35 +1126,35 @@ func (s *CurveScraper) spotProbe(ctx context.Context, base *BaseDEXScraper, swap
 	s.probeMu.Lock()
 	if s.probeCache == nil {
 		s.probeCache = make(map[curveProbeKey]curveProbeEntry)
-		s.probeFailures = make(map[common.Address]int)
-		s.probeRetryAt = make(map[common.Address]time.Time)
+		s.probeFailures = make(map[curveProbeKey]int)
+		s.probeRetryAt = make(map[curveProbeKey]time.Time)
 	}
 	if err != nil {
 		s.probeCache[key] = curveProbeEntry{block: swap.blockNumber, err: err}
-		s.probeFailures[swap.addr]++
-		n := s.probeFailures[swap.addr]
-		cooldown := curveProbeCooldown(n)
-		s.probeRetryAt[swap.addr] = now.Add(cooldown)
+		s.probeFailures[key]++
+		n := s.probeFailures[key]
+		cooldown := curveRetryCooldown(n)
+		s.probeRetryAt[key] = now.Add(cooldown)
 		s.probeMu.Unlock()
 
 		if n == curveProbeWarnAfter {
-			log.Warnf("Curve - spot price probe for pool %s failed %d times in a row, skipping deviation checks with backoff; further failures are logged at DEBUG: %v",
-				swap.addr.Hex(), n, err)
+			log.Warnf("Curve - spot price probe for %s failed %d times in a row, skipping deviation checks with backoff; further failures are logged at DEBUG: %v",
+				key, n, err)
 		} else {
-			log.Debugf("Curve - spot price probe failed (%d in a row), skipping deviation checks for %v, pool=%s, tx=%s: %v",
-				n, cooldown, swap.addr.Hex(), swap.swapID, err)
+			log.Debugf("Curve - spot price probe failed (%d in a row), skipping deviation checks for %v, %s, tx=%s: %v",
+				n, cooldown, key, swap.swapID, err)
 		}
 		return nil, nil, err
 	}
 
 	s.probeCache[key] = curveProbeEntry{block: swap.blockNumber, dx: dx, dy: dy}
-	n := s.probeFailures[swap.addr]
-	delete(s.probeFailures, swap.addr)
-	delete(s.probeRetryAt, swap.addr)
+	n := s.probeFailures[key]
+	delete(s.probeFailures, key)
+	delete(s.probeRetryAt, key)
 	s.probeMu.Unlock()
 
 	if n >= curveProbeWarnAfter {
-		log.Infof("Curve - spot price probe for pool %s works again after %d failures", swap.addr.Hex(), n)
+		log.Infof("Curve - spot price probe for %s works again after %d failures", key, n)
 	}
 	return dx, dy, nil
 }
@@ -1072,7 +1162,7 @@ func (s *CurveScraper) spotProbe(ctx context.Context, base *BaseDEXScraper, swap
 // probeDy queries get_dy (or get_dy_underlying) for the swap's direction at the state before
 // the swap's block.
 func (s *CurveScraper) probeDy(ctx context.Context, base *BaseDEXScraper, swap rawSwapData, dx *big.Int) (*big.Int, error) {
-	ctx, cancel := context.WithTimeout(ctx, curveProbeTimeout)
+	ctx, cancel := context.WithTimeout(ctx, curveCallTimeout)
 	defer cancel()
 
 	getDy := s.getDy
