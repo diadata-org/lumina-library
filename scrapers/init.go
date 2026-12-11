@@ -9,7 +9,6 @@ import (
 const (
 	BINANCE_EXCHANGE      = "Binance"
 	BITMART_EXCHANGE      = "BitMart"
-	BITMEX_EXCHANGE       = "BitMex"
 	COINBASE_EXCHANGE     = "CoinBase"
 	BYBIT_EXCHANGE        = "ByBit"
 	CRYPTODOTCOM_EXCHANGE = "Crypto.com"
@@ -20,7 +19,8 @@ const (
 	MEXC_EXCHANGE         = "MEXC"
 	BITGET_EXCHANGE       = "Bitget"
 	BITSTAMP_EXCHANGE     = "Bitstamp"
-	
+	HYPERLIQUID_EXCHANGE  = "Hyperliquid"
+
 	CURVE_EXCHANGE               = "Curve"
 	CURVE_BASE_EXCHANGE          = "Curve_Base"
 	UNISWAPV2_EXCHANGE           = "UniswapV2"
@@ -46,11 +46,11 @@ func init() {
 	Exchanges[BITMART_EXCHANGE] = models.Exchange{Name: BITMART_EXCHANGE, Centralized: true}
 	Exchanges[BINANCE_EXCHANGE] = models.Exchange{Name: BINANCE_EXCHANGE, Centralized: true}
 	Exchanges[BITGET_EXCHANGE] = models.Exchange{Name: BITGET_EXCHANGE, Centralized: true}
-	Exchanges[BITMEX_EXCHANGE] = models.Exchange{Name: BITMEX_EXCHANGE, Centralized: true}
 	Exchanges[BITSTAMP_EXCHANGE] = models.Exchange{Name: BITSTAMP_EXCHANGE, Centralized: true}
 	Exchanges[COINBASE_EXCHANGE] = models.Exchange{Name: COINBASE_EXCHANGE, Centralized: true}
 	Exchanges[CRYPTODOTCOM_EXCHANGE] = models.Exchange{Name: CRYPTODOTCOM_EXCHANGE, Centralized: true}
 	Exchanges[GATEIO_EXCHANGE] = models.Exchange{Name: GATEIO_EXCHANGE, Centralized: true}
+	Exchanges[HYPERLIQUID_EXCHANGE] = models.Exchange{Name: HYPERLIQUID_EXCHANGE, Centralized: true}
 	Exchanges[KRAKEN_EXCHANGE] = models.Exchange{Name: KRAKEN_EXCHANGE, Centralized: true}
 	Exchanges[KUCOIN_EXCHANGE] = models.Exchange{Name: KUCOIN_EXCHANGE, Centralized: true}
 	Exchanges[MEXC_EXCHANGE] = models.Exchange{Name: MEXC_EXCHANGE, Centralized: true}
