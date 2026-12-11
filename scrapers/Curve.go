@@ -2,9 +2,11 @@ package scrapers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +17,7 @@ import (
 	models "github.com/diadata-org/lumina-library/models"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/event"
 )
@@ -27,6 +30,54 @@ type CurvePair struct {
 	OutIndex int
 	InIndex  int
 	Address  common.Address
+	// Underlying says whether underlying_coins(i) equals the configured asset for both
+	// indices. Only then do TokenExchangeUnderlying events refer to this pair's assets. In meta
+	// and lending pools, underlying indices refer to different coins than coins(i).
+	Underlying curveUnderlyingState
+}
+
+// curveUnderlyingState is the result of comparing underlying_coins(i) with coins(i).
+type curveUnderlyingState int
+
+const (
+	underlyingUnknown  curveUnderlyingState = iota // undecided (e.g. RPC error): resolved on the next underlying swap
+	underlyingMatch                                // underlying swaps refer to the pair's assets
+	underlyingMismatch                             // underlying swaps refer to other coins (or the pool has none)
+)
+
+// curveGetDyFunc returns the pool's output amount for selling dx of coin i for coin j,
+// evaluated at the state before the given block.
+type curveGetDyFunc func(ctx context.Context, kind curveSwapKind, pool common.Address, i, j int, dx *big.Int, block uint64) (*big.Int, error)
+
+// curveUnderlyingFunc reports whether underlying_coins(idx) of pool equals coin. A non-nil
+// error means the answer is undecided (transport error), not that the pool has no such coin.
+type curveUnderlyingFunc func(ctx context.Context, pool common.Address, idx int, coin common.Address) (bool, error)
+
+// curveProbeKey identifies a spot price probe: one pool direction, per get_dy variant.
+// Results, failures and backoff are all tracked per key, so a direction or get_dy variant
+// that fails (e.g. get_dy_underlying reverting) doesn't affect the pool's other directions.
+type curveProbeKey struct {
+	pool common.Address
+	kind curveSwapKind
+	i, j int
+}
+
+func (k curveProbeKey) String() string {
+	return fmt.Sprintf("pool %s (kind %d, %d->%d)", k.pool.Hex(), k.kind, k.i, k.j)
+}
+
+// curveUnderlyingKey identifies one pair's underlying coin check.
+type curveUnderlyingKey struct {
+	pool          common.Address
+	outIdx, inIdx int
+}
+
+// curveProbeEntry caches a probe result for one block. A failed probe is cached as well
+// (err != nil), so that later swaps of the same block don't repeat the failing call.
+type curveProbeEntry struct {
+	block  uint64
+	dx, dy *big.Int
+	err    error
 }
 
 type CurveSwap struct {
@@ -43,6 +94,26 @@ type CurveScraper struct {
 	poolMap    map[common.Address][]CurvePair
 	exchange   string
 	blockchain string
+	getDy      curveGetDyFunc      // spot price probe; nil means on-chain get_dy via the REST client
+	underlying curveUnderlyingFunc // underlying coin check; nil means on-chain via the REST client
+
+	probeMu       sync.Mutex
+	probeCache    map[curveProbeKey]curveProbeEntry // latest probe per direction; all swaps of a block share it
+	probeFailures map[curveProbeKey]int             // consecutive probe failures per direction
+	probeRetryAt  map[curveProbeKey]time.Time       // no probes for a direction before this time (backoff after failures)
+	now           func() time.Time                  // clock; nil means time.Now
+
+	underlyingMu       sync.Mutex
+	underlyingFailures map[curveUnderlyingKey]int       // consecutive failed (undecided) underlying checks per pair
+	underlyingRetryAt  map[curveUnderlyingKey]time.Time // no underlying check for a pair before this time
+}
+
+// clock returns the current time, from s.now if set.
+func (s *CurveScraper) clock() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
 }
 
 type curveHooks struct {
@@ -107,44 +178,198 @@ func (s *CurveScraper) ensurePairForPool(
 	}
 
 	// need to supplement this direction: get coin address + Asset from chain
-	tokenOutAddr, err := coinAddressFromPool(ctx, restClient, addr, outIdx)
-	if err != nil || tokenOutAddr == (common.Address{}) {
-		return fmt.Errorf("get out-coin addr: %w", err)
-	}
-
-	tokenInAddr, err := coinAddressFromPool(ctx, restClient, addr, inIdx)
-	if err != nil || tokenInAddr == (common.Address{}) {
-		return fmt.Errorf("get in-coin addr: %w", err)
-	}
-
-	getAsset := func(a common.Address) (models.Asset, error) {
-		if isNative(a) {
-			return nativeAsset(s.blockchain), nil
-		}
-		return models.GetAsset(a, s.blockchain, restClient)
-	}
-
-	outAsset, err := getAsset(tokenOutAddr)
+	pair, err := s.buildCurvePair(ctx, restClient, addr, outIdx, inIdx)
 	if err != nil {
 		return err
-	}
-	inAsset, err := getAsset(tokenInAddr)
-	if err != nil {
-		return err
-	}
-
-	pair := CurvePair{
-		OutAsset: outAsset,
-		InAsset:  inAsset,
-		OutIndex: outIdx,
-		InIndex:  inIdx,
-		Address:  addr,
 	}
 
 	lock.Lock()
 	defer lock.Unlock()
 	s.poolMap[addr] = append(s.poolMap[addr], pair)
 	return nil
+}
+
+// buildCurvePair resolves the coins at outIdx/inIdx of pool and their asset metadata.
+func (s *CurveScraper) buildCurvePair(
+	ctx context.Context,
+	client *ethclient.Client,
+	addr common.Address,
+	outIdx int,
+	inIdx int,
+) (CurvePair, error) {
+	tokenOutAddr, err := coinAddressFromPool(ctx, client, addr, outIdx)
+	if err != nil || tokenOutAddr == (common.Address{}) {
+		return CurvePair{}, fmt.Errorf("get out-coin addr: %w", err)
+	}
+	tokenInAddr, err := coinAddressFromPool(ctx, client, addr, inIdx)
+	if err != nil || tokenInAddr == (common.Address{}) {
+		return CurvePair{}, fmt.Errorf("get in-coin addr: %w", err)
+	}
+
+	getAsset := func(a common.Address) (models.Asset, error) {
+		if isNative(a) {
+			return nativeAsset(s.blockchain), nil
+		}
+		return models.GetAsset(a, s.blockchain, client)
+	}
+
+	outAsset, err := getAsset(tokenOutAddr)
+	if err != nil {
+		return CurvePair{}, err
+	}
+	inAsset, err := getAsset(tokenInAddr)
+	if err != nil {
+		return CurvePair{}, err
+	}
+
+	return CurvePair{
+		OutAsset:   outAsset,
+		InAsset:    inAsset,
+		OutIndex:   outIdx,
+		InIndex:    inIdx,
+		Address:    addr,
+		Underlying: s.resolveUnderlying(ctx, client, addr, outIdx, inIdx, tokenOutAddr, tokenInAddr),
+	}, nil
+}
+
+// resolveUnderlying compares underlying_coins with the pair's coins for both indices.
+// It is called when a pair is set up and, while the result is undecided, again on underlying
+// swaps. As those calls block the pool's event loop, they are bounded by curveCallTimeout, and
+// after an undecided result the pair is not checked again before a backoff expires (see
+// curveRetryCooldown). During the backoff, underlyingUnknown is returned without an RPC call.
+func (s *CurveScraper) resolveUnderlying(
+	ctx context.Context,
+	client *ethclient.Client,
+	pool common.Address,
+	outIdx, inIdx int,
+	outCoin, inCoin common.Address,
+) curveUnderlyingState {
+	key := curveUnderlyingKey{pool: pool, outIdx: outIdx, inIdx: inIdx}
+	now := s.clock()
+
+	s.underlyingMu.Lock()
+	retryAt := s.underlyingRetryAt[key]
+	s.underlyingMu.Unlock()
+	if now.Before(retryAt) {
+		return underlyingUnknown
+	}
+
+	check := s.underlying
+	if check == nil {
+		if client == nil {
+			return underlyingUnknown
+		}
+		check = func(ctx context.Context, pool common.Address, idx int, coin common.Address) (bool, error) {
+			return underlyingCoinMatchesRPC(ctx, client, pool, idx, coin)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, curveCallTimeout)
+	defer cancel()
+
+	state, err := underlyingStateOf(ctx, check, pool, outIdx, inIdx, outCoin, inCoin)
+
+	s.underlyingMu.Lock()
+	if s.underlyingFailures == nil {
+		s.underlyingFailures = make(map[curveUnderlyingKey]int)
+		s.underlyingRetryAt = make(map[curveUnderlyingKey]time.Time)
+	}
+	if err != nil {
+		s.underlyingFailures[key]++
+		n := s.underlyingFailures[key]
+		cooldown := curveRetryCooldown(n)
+		s.underlyingRetryAt[key] = now.Add(cooldown)
+		s.underlyingMu.Unlock()
+
+		if n == 1 {
+			log.Warnf("Curve - could not check underlying coins of pool %s (%d,%d), underlying swaps are skipped until it succeeds; retrying with backoff, further failures are logged at DEBUG: %v",
+				pool.Hex(), outIdx, inIdx, err)
+		} else {
+			log.Debugf("Curve - underlying coin check failed (%d in a row), retrying in %v, pool=%s (%d,%d): %v",
+				n, cooldown, pool.Hex(), outIdx, inIdx, err)
+		}
+		return underlyingUnknown
+	}
+	delete(s.underlyingFailures, key)
+	delete(s.underlyingRetryAt, key)
+	s.underlyingMu.Unlock()
+	return state
+}
+
+// underlyingStateOf runs check for both indices. A non-nil error means undecided.
+func underlyingStateOf(
+	ctx context.Context,
+	check curveUnderlyingFunc,
+	pool common.Address,
+	outIdx, inIdx int,
+	outCoin, inCoin common.Address,
+) (curveUnderlyingState, error) {
+	for _, c := range []struct {
+		idx  int
+		coin common.Address
+	}{{outIdx, outCoin}, {inIdx, inCoin}} {
+		match, err := check(ctx, pool, c.idx, c.coin)
+		if err != nil {
+			return underlyingUnknown, fmt.Errorf("underlying_coins(%d): %w", c.idx, err)
+		}
+		if !match {
+			return underlyingMismatch, nil
+		}
+	}
+	return underlyingMatch, nil
+}
+
+// underlyingCoinMatchesRPC reports whether underlying_coins(idx) of pool equals coin.
+// A revert (pool without underlying coins) is a definite "no". Other errors, such as
+// transport errors, are returned so that the caller can retry later.
+func underlyingCoinMatchesRPC(ctx context.Context, client *ethclient.Client, pool common.Address, idx int, coin common.Address) (bool, error) {
+	c, err := curvepool.NewCurvepoolCaller(pool, client)
+	if err != nil {
+		return false, err
+	}
+	underlying, err := c.UnderlyingCoins(&bind.CallOpts{Context: ctx}, big.NewInt(int64(idx)))
+	if err != nil {
+		if isDefiniteCallFailure(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return underlying == coin, nil
+}
+
+// isDefiniteCallFailure reports whether a contract call failed because of the contract
+// (revert, no code, missing function returning no data) rather than because of the transport.
+func isDefiniteCallFailure(err error) bool {
+	if errors.Is(err, bind.ErrNoCode) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "revert") ||
+		// empty return data: function missing on a contract whose fallback doesn't revert
+		strings.Contains(msg, "empty string")
+}
+
+// setUnderlyingState stores the resolved underlying state of the pair (pool, outIdx, inIdx).
+//
+// Readers take a snapshot of the poolMap slice under RLock and iterate it after unlocking, so
+// elements of a published slice must never change. The update is therefore copy-on-write: a
+// modified copy replaces the slice under the lock, and existing snapshots stay untouched.
+// (Appending in the ensure functions is safe as is: it only writes beyond the length of any
+// existing snapshot.)
+func (s *CurveScraper) setUnderlyingState(pool common.Address, outIdx, inIdx int, state curveUnderlyingState, lock *sync.RWMutex) {
+	lock.Lock()
+	defer lock.Unlock()
+	pairs := slices.Clone(s.poolMap[pool])
+	changed := false
+	for k := range pairs {
+		if pairs[k].OutIndex == outIdx && pairs[k].InIndex == inIdx && pairs[k].Underlying != state {
+			pairs[k].Underlying = state
+			changed = true
+		}
+	}
+	if changed {
+		s.poolMap[pool] = pairs
+	}
 }
 
 // StartStream: Base will call this when starting a stream for an address
@@ -155,6 +380,13 @@ func (h *curveHooks) StartStream(
 	tradesChan chan models.Trade,
 	lock *sync.RWMutex,
 ) {
+	lock.RLock()
+	pairs := h.s.poolMap[addr]
+	lock.RUnlock()
+	for _, pair := range pairs {
+		log.Infof("Curve - subscribe to %s with pair %s", addr.Hex(), pair.OutAsset.Symbol+"-"+pair.InAsset.Symbol)
+	}
+
 	h.s.watchSwaps(ctx, base, addr, tradesChan, lock)
 }
 
@@ -294,37 +526,9 @@ func (s *CurveScraper) ensurePairInPoolMap(
 		return fmt.Errorf("nil REST client for Curve")
 	}
 
-	tokenOutAddr, err := coinAddressFromPool(ctx, client, addr, outIdx)
-	if err != nil || tokenOutAddr == (common.Address{}) {
-		return fmt.Errorf("get out-coin addr: %w", err)
-	}
-	tokenInAddr, err := coinAddressFromPool(ctx, client, addr, inIdx)
-	if err != nil || tokenInAddr == (common.Address{}) {
-		return fmt.Errorf("get in-coin addr: %w", err)
-	}
-
-	getAsset := func(a common.Address) (models.Asset, error) {
-		if isNative(a) {
-			return nativeAsset(s.blockchain), nil
-		}
-		return models.GetAsset(a, s.blockchain, client)
-	}
-
-	outAsset, err := getAsset(tokenOutAddr)
+	pair, err := s.buildCurvePair(ctx, client, addr, outIdx, inIdx)
 	if err != nil {
 		return err
-	}
-	inAsset, err := getAsset(tokenInAddr)
-	if err != nil {
-		return err
-	}
-
-	pair := CurvePair{
-		OutAsset: outAsset,
-		InAsset:  inAsset,
-		OutIndex: outIdx,
-		InIndex:  inIdx,
-		Address:  addr,
 	}
 
 	lock.Lock()
@@ -336,53 +540,53 @@ func (s *CurveScraper) ensurePairInPoolMap(
 
 // Swap subscription & processing logic
 
+// curveSwapKind identifies the event (and hence the pool interface) a swap came from.
+// It determines which get_dy variant is used to probe the pool's spot price.
+type curveSwapKind int
+
+const (
+	curveKindPool       curveSwapKind = iota // TokenExchange(int128 ids): get_dy(int128,int128,uint256)
+	curveKindFactory                         // TokenExchange(uint256 ids): get_dy(uint256,uint256,uint256)
+	curveKindTwoCrypto                       // twocrypto-optimized TokenExchange: get_dy(uint256,uint256,uint256)
+	curveKindUnderlying                      // TokenExchangeUnderlying: get_dy_underlying(int128,int128,uint256)
+)
+
 type rawSwapData struct {
-	addr     common.Address
-	soldID   int
-	boughtID int
-	sold     *big.Int
-	bought   *big.Int
-	swapID   string
+	addr        common.Address
+	soldID      int
+	boughtID    int
+	sold        *big.Int
+	bought      *big.Int
+	swapID      string
+	kind        curveSwapKind
+	blockNumber uint64
+	removed     bool // log reverted by a chain reorg
+}
+
+func newRawSwapData(raw types.Log, soldID, boughtID, sold, bought *big.Int, kind curveSwapKind) rawSwapData {
+	return rawSwapData{
+		addr:        raw.Address,
+		soldID:      int(soldID.Int64()),
+		boughtID:    int(boughtID.Int64()),
+		sold:        sold,
+		bought:      bought,
+		swapID:      raw.TxHash.Hex(),
+		kind:        kind,
+		blockNumber: raw.BlockNumber,
+		removed:     raw.Removed,
+	}
 }
 
 func (s *CurveScraper) extractSwapData(ev interface{}) (rawSwapData, error) {
 	switch e := ev.(type) {
 	case curvepool.CurvepoolTokenExchange:
-		return rawSwapData{
-			addr:     e.Raw.Address,
-			soldID:   int(e.SoldId.Int64()),
-			boughtID: int(e.BoughtId.Int64()),
-			sold:     e.TokensSold,
-			bought:   e.TokensBought,
-			swapID:   e.Raw.TxHash.Hex(),
-		}, nil
+		return newRawSwapData(e.Raw, e.SoldId, e.BoughtId, e.TokensSold, e.TokensBought, curveKindPool), nil
 	case curvefifactory.CurvefifactoryTokenExchange:
-		return rawSwapData{
-			addr:     e.Raw.Address,
-			soldID:   int(e.SoldId.Int64()),
-			boughtID: int(e.BoughtId.Int64()),
-			sold:     e.TokensSold,
-			bought:   e.TokensBought,
-			swapID:   e.Raw.TxHash.Hex(),
-		}, nil
+		return newRawSwapData(e.Raw, e.SoldId, e.BoughtId, e.TokensSold, e.TokensBought, curveKindFactory), nil
 	case curvefitwocryptooptimized.CurvefitwocryptooptimizedTokenExchange:
-		return rawSwapData{
-			addr:     e.Raw.Address,
-			soldID:   int(e.SoldId.Int64()),
-			boughtID: int(e.BoughtId.Int64()),
-			sold:     e.TokensSold,
-			bought:   e.TokensBought,
-			swapID:   e.Raw.TxHash.Hex(),
-		}, nil
+		return newRawSwapData(e.Raw, e.SoldId, e.BoughtId, e.TokensSold, e.TokensBought, curveKindTwoCrypto), nil
 	case curvepool.CurvepoolTokenExchangeUnderlying:
-		return rawSwapData{
-			addr:     e.Raw.Address,
-			soldID:   int(e.SoldId.Int64()),
-			boughtID: int(e.BoughtId.Int64()),
-			sold:     e.TokensSold,
-			bought:   e.TokensBought,
-			swapID:   e.Raw.TxHash.Hex(),
-		}, nil
+		return newRawSwapData(e.Raw, e.SoldId, e.BoughtId, e.TokensSold, e.TokensBought, curveKindUnderlying), nil
 	default:
 		return rawSwapData{}, fmt.Errorf("unknown swap type")
 	}
@@ -521,7 +725,7 @@ func (s *CurveScraper) watchSwaps(
 			select {
 			case rawSwap, ok := <-feeds.Sink:
 				if ok {
-					s.handleRawSwap(*rawSwap, base, address, lock, tradesChannel)
+					s.handleRawSwap(ctx, *rawSwap, base, address, lock, tradesChannel)
 				} else {
 					base.SubscribeChannel() <- address
 					return
@@ -529,7 +733,7 @@ func (s *CurveScraper) watchSwaps(
 
 			case rawSwapCurvefiFactory, ok := <-feeds.factorySink:
 				if ok {
-					s.handleRawSwap(*rawSwapCurvefiFactory, base, address, lock, tradesChannel)
+					s.handleRawSwap(ctx, *rawSwapCurvefiFactory, base, address, lock, tradesChannel)
 				} else {
 					base.SubscribeChannel() <- address
 					return
@@ -537,7 +741,7 @@ func (s *CurveScraper) watchSwaps(
 
 			case rawSwapTwoCrypto, ok := <-feeds.twoSink:
 				if ok {
-					s.handleRawSwap(*rawSwapTwoCrypto, base, address, lock, tradesChannel)
+					s.handleRawSwap(ctx, *rawSwapTwoCrypto, base, address, lock, tradesChannel)
 				} else {
 					base.SubscribeChannel() <- address
 					return
@@ -545,7 +749,7 @@ func (s *CurveScraper) watchSwaps(
 
 			case rawSwapUnderlying, ok := <-feeds.underlyingSink:
 				if ok {
-					s.handleRawSwap(*rawSwapUnderlying, base, address, lock, tradesChannel)
+					s.handleRawSwap(ctx, *rawSwapUnderlying, base, address, lock, tradesChannel)
 				} else {
 					base.SubscribeChannel() <- address
 					return
@@ -578,6 +782,7 @@ func (s *CurveScraper) watchSwaps(
 
 // handle different event types uniformly
 func (s *CurveScraper) handleRawSwap(
+	ctx context.Context,
 	ev interface{},
 	base *BaseDEXScraper,
 	address common.Address,
@@ -587,6 +792,19 @@ func (s *CurveScraper) handleRawSwap(
 	swapData, err := s.extractSwapData(ev)
 	if err != nil {
 		log.Error("Curve - error normalizing swap: ", err)
+		return
+	}
+	// Any event proves the subscription is alive, including swaps dropped below.
+	base.UpdateLastTradeTime(address, time.Now(), lock)
+
+	if swapData.removed {
+		return
+	}
+
+	minRawAmount, maxPriceDeviation := swapSanityConfig()
+	if !hasRoundingPrecision(swapData.sold, swapData.bought, minRawAmount) {
+		log.Debugf("Curve - skip swap with rounding-distorted price (sold=%v, bought=%v), pool=%s",
+			swapData.sold, swapData.bought, swapData.addr.Hex())
 		return
 	}
 
@@ -603,9 +821,34 @@ func (s *CurveScraper) handleRawSwap(
 		return
 	}
 
-	log.Infof("Curve - subscribe to %s with pair %s",
-		address.Hex(), pair.OutAsset.Symbol+"-"+pair.InAsset.Symbol,
-	)
+	// Underlying indices refer to underlying_coins, which differ from coins(i) in meta and
+	// lending pools. Processing them would attribute the trade to the wrong assets/decimals.
+	if swapData.kind == curveKindUnderlying {
+		state := pair.Underlying
+		if state == underlyingUnknown {
+			state = s.resolveUnderlying(ctx, base.RESTClient(), swapData.addr, pair.OutIndex, pair.InIndex,
+				common.HexToAddress(pair.OutAsset.Address), common.HexToAddress(pair.InAsset.Address))
+			if state != underlyingUnknown {
+				s.setUnderlyingState(swapData.addr, pair.OutIndex, pair.InIndex, state, lock)
+			}
+		}
+		if state != underlyingMatch {
+			log.Debugf("Curve - skip underlying swap: underlying coins differ from pair %s-%s (or undecided), pool=%s, tx=%s",
+				pair.OutAsset.Symbol, pair.InAsset.Symbol, swapData.addr.Hex(), swapData.swapID)
+			return
+		}
+	}
+
+	// Compare the execution price with the pool's spot price before the swap's block.
+	// Fail open: an unavailable reference price must not stop the feed.
+	// Probe failures are logged (and backed off) inside spotProbe.
+	if dx, dy, err := s.spotProbe(ctx, base, swapData, minRawAmount); err != nil {
+		log.Tracef("Curve - no spot price, skipping deviation check, pool=%s, tx=%s: %v", swapData.addr.Hex(), swapData.swapID, err)
+	} else if deviation := curveSpotDeviation(swapData.sold, swapData.bought, dx, dy); deviation > maxPriceDeviation {
+		log.Warnf("Curve - skip swap deviating from pool spot price: deviation=%.4f, sold=%v, bought=%v, probe dx=%v dy=%v, pool=%s, tx=%s",
+			deviation, swapData.sold, swapData.bought, dx, dy, swapData.addr.Hex(), swapData.swapID)
+		return
+	}
 
 	var decSold, decBought int
 	switch swapData.soldID {
@@ -666,9 +909,6 @@ func (s *CurveScraper) processSwap(
 		s.exchange,
 		s.blockchain,
 	)
-
-	// update lastTradeTime using Base (one of the key points attached to base)
-	base.UpdateLastTradeTime(address, t.Time, lock)
 
 	tradesChannel <- t
 	logTrade(t)
@@ -779,5 +1019,206 @@ func nativeAsset(chain string) models.Asset {
 		Address:    NativeETHSentinel,
 		Decimals:   18,
 		Blockchain: chain,
+	}
+}
+
+// curveProbeMaxDivisor caps how much smaller than the swap the spot price probe is.
+const curveProbeMaxDivisor = 1000
+
+// curveCallTimeout bounds blocking RPC calls made while processing a swap (get_dy probe,
+// underlying coin check). It is short, as such calls block the pool's event loop.
+const curveCallTimeout = 2 * time.Second
+
+// curveProbeWarnAfter is the number of consecutive probe failures of a pool after which a
+// single WARN is logged. Other failures are logged at DEBUG, as a pool whose get_dy doesn't
+// match its event kind fails on every swap.
+const curveProbeWarnAfter = 3
+
+// After a failed call (get_dy probe, underlying coin check), the call is not retried for a
+// cooldown that doubles with each consecutive failure, from curveRetryCooldownMin up to
+// curveRetryCooldownMax. During an RPC outage this keeps swaps from each blocking the pool's
+// event loop for curveCallTimeout, and a call that never works costs one attempt per
+// curveRetryCooldownMax.
+const (
+	curveRetryCooldownMin = 5 * time.Second
+	curveRetryCooldownMax = 5 * time.Minute
+)
+
+// errCurveProbeSkipped means no probe was attempted because of a recent failure.
+var errCurveProbeSkipped = errors.New("spot price probe skipped after recent failure")
+
+// curveRetryCooldown returns the backoff after the given number of consecutive failures.
+func curveRetryCooldown(failures int) time.Duration {
+	d := curveRetryCooldownMin
+	for k := 1; k < failures && d < curveRetryCooldownMax; k++ {
+		d *= 2
+	}
+	if d > curveRetryCooldownMax {
+		d = curveRetryCooldownMax
+	}
+	return d
+}
+
+// curveProbeAmount returns the sold-side amount used to probe the pool's spot price: a
+// fraction of the swap (at most 1/curveProbeMaxDivisor), so the probe has negligible price
+// impact, but large enough that both sides stay at least minRaw and the probe itself is not
+// distorted by rounding. sold and bought are expected to be at least minRaw.
+func curveProbeAmount(sold, bought, minRaw *big.Int) *big.Int {
+	floor := minRaw
+	if floor == nil || floor.Sign() <= 0 {
+		floor = big.NewInt(1)
+	}
+	k := big.NewInt(curveProbeMaxDivisor)
+	if q := new(big.Int).Quo(sold, floor); q.Cmp(k) < 0 {
+		k = q
+	}
+	if q := new(big.Int).Quo(bought, floor); q.Cmp(k) < 0 {
+		k = q
+	}
+	if k.Sign() <= 0 {
+		k = big.NewInt(1)
+	}
+	return new(big.Int).Quo(sold, k)
+}
+
+// curveSpotDeviation returns the relative deviation of the swap's execution price sold/bought
+// from the probed spot price dx/dy. Both are ratios of raw amounts of the same coins, so the
+// decimals cancel. As get_dy includes the pool fee, no fee allowance is needed.
+func curveSpotDeviation(sold, bought, dx, dy *big.Int) float64 {
+	if bought == nil || dx == nil || dy == nil || bought.Sign() <= 0 || dx.Sign() <= 0 || dy.Sign() <= 0 {
+		return math.Inf(1)
+	}
+	num := new(big.Float).SetPrec(256).SetInt(new(big.Int).Mul(sold, dy))
+	den := new(big.Float).SetPrec(256).SetInt(new(big.Int).Mul(bought, dx))
+	ratio, _ := new(big.Float).Quo(num, den).Float64()
+	return math.Abs(ratio - 1)
+}
+
+// spotProbe returns the probe amounts (dx, dy) describing the pool's spot price before the
+// swap's block. Results are cached per direction and block, so all swaps of one block cost a
+// single RPC call. Note that later swaps of a block are thus compared with the state before
+// the block, including the impact of earlier swaps in the same block.
+//
+// Failures are cached for the block too, and put the direction into a backoff (see
+// curveRetryCooldown) during which errCurveProbeSkipped is returned without an RPC call.
+// During a full RPC outage, each direction thus costs one timed-out call per cooldown.
+func (s *CurveScraper) spotProbe(ctx context.Context, base *BaseDEXScraper, swap rawSwapData, minRaw *big.Int) (dx, dy *big.Int, err error) {
+	key := curveProbeKey{pool: swap.addr, kind: swap.kind, i: swap.soldID, j: swap.boughtID}
+	now := s.clock()
+
+	s.probeMu.Lock()
+	entry, cached := s.probeCache[key]
+	retryAt := s.probeRetryAt[key]
+	s.probeMu.Unlock()
+	if cached && swap.blockNumber > 0 && entry.block == swap.blockNumber {
+		if entry.err != nil {
+			return nil, nil, errCurveProbeSkipped
+		}
+		return entry.dx, entry.dy, nil
+	}
+	if now.Before(retryAt) {
+		return nil, nil, errCurveProbeSkipped
+	}
+
+	dx = curveProbeAmount(swap.sold, swap.bought, minRaw)
+	dy, err = s.probeDy(ctx, base, swap, dx)
+
+	s.probeMu.Lock()
+	if s.probeCache == nil {
+		s.probeCache = make(map[curveProbeKey]curveProbeEntry)
+		s.probeFailures = make(map[curveProbeKey]int)
+		s.probeRetryAt = make(map[curveProbeKey]time.Time)
+	}
+	if err != nil {
+		s.probeCache[key] = curveProbeEntry{block: swap.blockNumber, err: err}
+		s.probeFailures[key]++
+		n := s.probeFailures[key]
+		cooldown := curveRetryCooldown(n)
+		s.probeRetryAt[key] = now.Add(cooldown)
+		s.probeMu.Unlock()
+
+		if n == curveProbeWarnAfter {
+			log.Warnf("Curve - spot price probe for %s failed %d times in a row, skipping deviation checks with backoff; further failures are logged at DEBUG: %v",
+				key, n, err)
+		} else {
+			log.Debugf("Curve - spot price probe failed (%d in a row), skipping deviation checks for %v, %s, tx=%s: %v",
+				n, cooldown, key, swap.swapID, err)
+		}
+		return nil, nil, err
+	}
+
+	s.probeCache[key] = curveProbeEntry{block: swap.blockNumber, dx: dx, dy: dy}
+	n := s.probeFailures[key]
+	delete(s.probeFailures, key)
+	delete(s.probeRetryAt, key)
+	s.probeMu.Unlock()
+
+	if n >= curveProbeWarnAfter {
+		log.Infof("Curve - spot price probe for %s works again after %d failures", key, n)
+	}
+	return dx, dy, nil
+}
+
+// probeDy queries get_dy (or get_dy_underlying) for the swap's direction at the state before
+// the swap's block.
+func (s *CurveScraper) probeDy(ctx context.Context, base *BaseDEXScraper, swap rawSwapData, dx *big.Int) (*big.Int, error) {
+	ctx, cancel := context.WithTimeout(ctx, curveCallTimeout)
+	defer cancel()
+
+	getDy := s.getDy
+	if getDy == nil {
+		client := base.RESTClient()
+		if client == nil {
+			return nil, fmt.Errorf("nil REST client")
+		}
+		getDy = func(ctx context.Context, kind curveSwapKind, pool common.Address, i, j int, dx *big.Int, block uint64) (*big.Int, error) {
+			return curveGetDyRPC(ctx, client, kind, pool, i, j, dx, block)
+		}
+	}
+	return getDy(ctx, swap.kind, swap.addr, swap.soldID, swap.boughtID, dx, swap.blockNumber)
+}
+
+// curveGetDyRPC calls the get_dy variant matching kind on pool at block-1.
+// The ABI selector of get_dy depends on the index type (int128 vs uint256), which matches
+// the index type of the pool's TokenExchange event and hence its kind.
+func curveGetDyRPC(
+	ctx context.Context,
+	client *ethclient.Client,
+	kind curveSwapKind,
+	pool common.Address,
+	i, j int,
+	dx *big.Int,
+	block uint64,
+) (*big.Int, error) {
+	opts := &bind.CallOpts{Context: ctx}
+	if block > 0 {
+		opts.BlockNumber = new(big.Int).SetUint64(block - 1)
+	}
+	bi, bj := big.NewInt(int64(i)), big.NewInt(int64(j))
+
+	switch kind {
+	case curveKindPool, curveKindUnderlying:
+		c, err := curvepool.NewCurvepoolCaller(pool, client)
+		if err != nil {
+			return nil, err
+		}
+		if kind == curveKindUnderlying {
+			return c.GetDyUnderlying(opts, bi, bj, dx)
+		}
+		return c.GetDy(opts, bi, bj, dx)
+	case curveKindFactory:
+		c, err := curvefifactory.NewCurvefifactoryCaller(pool, client)
+		if err != nil {
+			return nil, err
+		}
+		return c.GetDy(opts, bi, bj, dx)
+	case curveKindTwoCrypto:
+		c, err := curvefitwocryptooptimized.NewCurvefitwocryptooptimizedCaller(pool, client)
+		if err != nil {
+			return nil, err
+		}
+		return c.GetDy(opts, bi, bj, dx)
+	default:
+		return nil, fmt.Errorf("unknown curve swap kind %d", kind)
 	}
 }
