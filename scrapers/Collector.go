@@ -47,8 +47,14 @@ func Collector(
 	var starttime time.Time
 
 	// restartFailures counts consecutive failed config reads per exchange when restarting its
-	// scraper. Only accessed by the goroutine below.
+	// scraper. restartPending marks exchanges whose config read is in flight. Both are only
+	// accessed by the goroutine below.
 	restartFailures := make(map[string]int)
+	restartPending := make(map[string]bool)
+	// restartResults receives the config reads for scraper restarts. The reads run in their own
+	// goroutines because they can take minutes (retries, timeouts, GitHub rate limits), and the
+	// loop below must keep draining trades and serving triggers meanwhile.
+	restartResults := make(chan restartResult)
 
 	go func() {
 		for {
@@ -113,25 +119,36 @@ func Collector(
 				tradesblockMap = make(map[string]models.TradesBlock)
 
 			case exchange := <-failoverChannel:
-				log.Debugf("Collector - Restart scraper for %s.", exchange)
-				exchangePairs, epErr := models.ExchangePairsFromConfigFiles([]string{exchange}, branchMarketConfig)
-				if epErr != nil {
-					// Don't restart with a missing or partial config, and don't stop the other
-					// exchanges either: retry the restart later.
-					restartFailures[exchange]++
-					delay := failoverRetryDelay(restartFailures[exchange])
-					log.Errorf("Collector - Read exchange pairs config for %s failed (%d in a row), retrying restart in %v: %v",
-						exchange, restartFailures[exchange], delay, epErr)
-					time.AfterFunc(delay, func() { failoverChannel <- exchange })
+				if restartPending[exchange] {
+					log.Debugf("Collector - Restart of %s already in progress.", exchange)
 					continue
 				}
-				delete(restartFailures, exchange)
+				restartPending[exchange] = true
+				log.Debugf("Collector - Restart scraper for %s.", exchange)
+				go func() {
+					exchangePairs, err := readExchangePairs([]string{exchange}, branchMarketConfig)
+					restartResults <- restartResult{exchange: exchange, exchangePairs: exchangePairs, err: err}
+				}()
+
+			case res := <-restartResults:
+				delete(restartPending, res.exchange)
+				if res.err != nil {
+					// Don't restart with a missing or partial config, and don't stop the other
+					// exchanges either: retry the restart later.
+					restartFailures[res.exchange]++
+					delay := failoverRetryDelay(restartFailures[res.exchange])
+					log.Errorf("Collector - Read exchange pairs config for %s failed (%d in a row), retrying restart in %v: %v",
+						res.exchange, restartFailures[res.exchange], delay, res.err)
+					time.AfterFunc(delay, func() { failoverChannel <- res.exchange })
+					continue
+				}
+				delete(restartFailures, res.exchange)
 				wg.Add(1)
-				newExchangepairMap := models.MakeExchangepairMap(exchangePairs)
+				newExchangepairMap := models.MakeExchangepairMap(res.exchangePairs)
 				go RunScraper(
 					context.Background(),
-					exchange,
-					newExchangepairMap[exchange],
+					res.exchange,
+					newExchangepairMap[res.exchange],
 					[]models.Pool{},
 					tradesChannelIn,
 					failoverChannel,
@@ -143,6 +160,16 @@ func Collector(
 	}()
 
 	defer wg.Wait()
+}
+
+// readExchangePairs reads exchange pair configs. It is a variable so tests can stub it.
+var readExchangePairs = models.ExchangePairsFromConfigFiles
+
+// restartResult is the outcome of reading an exchange's config for a scraper restart.
+type restartResult struct {
+	exchange      string
+	exchangePairs []models.ExchangePair
+	err           error
 }
 
 // Retry delays for restarting a scraper whose config couldn't be read: they double with each
