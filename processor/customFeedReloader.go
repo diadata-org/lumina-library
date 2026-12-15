@@ -33,7 +33,7 @@ func (s *customFeedsState) Replace(feeds []models.CustomFeed) {
 func startCustomFeedsReloader(
 	state *customFeedsState,
 	interval time.Duration,
-	branchFeedConfig string,
+	branchConfig string,
 	exchangePairs []models.ExchangePair,
 ) (stop func()) {
 	ticker := time.NewTicker(interval)
@@ -46,7 +46,7 @@ func startCustomFeedsReloader(
 			case <-done:
 				return
 			case <-ticker.C:
-				newFeeds, err := models.FeedsFromConfigFile(branchFeedConfig)
+				newFeeds, err := models.FeedsFromConfigFile(branchConfig)
 				if err != nil {
 					log.Warnf("Processor - FeedsFromConfigFile reload failed, keeping previous customFeeds: %v", err)
 					continue

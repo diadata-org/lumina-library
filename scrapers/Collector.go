@@ -46,6 +46,10 @@ func Collector(
 	tradesblockMap := make(map[string]models.TradesBlock)
 	var starttime time.Time
 
+	// restartFailures counts consecutive failed config reads per exchange when restarting its
+	// scraper. Only accessed by the goroutine below.
+	restartFailures := make(map[string]int)
+
 	go func() {
 		for {
 			select {
@@ -110,12 +114,19 @@ func Collector(
 
 			case exchange := <-failoverChannel:
 				log.Debugf("Collector - Restart scraper for %s.", exchange)
-				wg.Add(1)
-				cexLists := []string{exchange}
-				exchangePairs, epErr := models.ExchangePairsFromConfigFiles(cexLists, branchMarketConfig)
+				exchangePairs, epErr := models.ExchangePairsFromConfigFiles([]string{exchange}, branchMarketConfig)
 				if epErr != nil {
-					log.Fatal("Read exchange pairs from latest config: ", epErr)
+					// Don't restart with a missing or partial config, and don't stop the other
+					// exchanges either: retry the restart later.
+					restartFailures[exchange]++
+					delay := failoverRetryDelay(restartFailures[exchange])
+					log.Errorf("Collector - Read exchange pairs config for %s failed (%d in a row), retrying restart in %v: %v",
+						exchange, restartFailures[exchange], delay, epErr)
+					time.AfterFunc(delay, func() { failoverChannel <- exchange })
+					continue
 				}
+				delete(restartFailures, exchange)
+				wg.Add(1)
 				newExchangepairMap := models.MakeExchangepairMap(exchangePairs)
 				go RunScraper(
 					context.Background(),
@@ -132,4 +143,21 @@ func Collector(
 	}()
 
 	defer wg.Wait()
+}
+
+// Retry delays for restarting a scraper whose config couldn't be read: they double with each
+// consecutive failure, so that a long GitHub outage doesn't cause a request every few seconds.
+const (
+	failoverRetryDelayMin = 30 * time.Second
+	failoverRetryDelayMax = 10 * time.Minute
+)
+
+// failoverRetryDelay returns the delay before the next restart attempt after the given number
+// of consecutive failures.
+func failoverRetryDelay(failures int) time.Duration {
+	d := failoverRetryDelayMin
+	for k := 1; k < failures && d < failoverRetryDelayMax; k++ {
+		d *= 2
+	}
+	return min(d, failoverRetryDelayMax)
 }

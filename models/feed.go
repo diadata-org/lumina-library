@@ -66,9 +66,9 @@ func (cf *CustomFeed) Admissible(eps []ExchangePair) bool {
 	return true
 }
 
-func FeedsFromConfigFile(branchFeedConfig string) ([]CustomFeed, error) {
+func FeedsFromConfigFile(branchConfig string) ([]CustomFeed, error) {
 
-	jsonFile, err := utils.GetConfig("feeds", "feeds", branchFeedConfig)
+	jsonFile, err := utils.GetConfig("feeds", "feeds", branchConfig)
 	if err != nil {
 		return nil, fmt.Errorf("GetConfig(feeds): %v", err)
 	}
