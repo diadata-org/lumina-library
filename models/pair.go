@@ -48,32 +48,37 @@ func (p *Pair) Identifier() string {
 	return p.QuoteToken.Blockchain + "-" + p.QuoteToken.Address + "-" + p.BaseToken.Blockchain + "-" + p.BaseToken.Address
 }
 
-// According to pairs config file + symbol identifiers directory, construct []ExchangePair
-// - exchangeList:        List of exchange names (e.g. ["GateIO", "Binance"])
-// - return:              List of ExchangePairs with WatchDogDelay
-// - return err:          Error if any
-func ExchangePairsFromConfigFiles(exchangeList []string, branch string) (allExchangePairs []ExchangePair, err error) {
-
+// ExchangePairsFromConfigFiles constructs the exchange pairs of all exchanges in exchangeList
+// from their pairs config and symbol identification config at branch.
+//
+// If the configs of some exchanges can't be read, the pairs of the other exchanges are returned
+// together with an error naming the failed exchanges, so that the caller can decide whether to
+// run without them. Pairs that can't be constructed (e.g. unknown symbol) are skipped and logged.
+func ExchangePairsFromConfigFiles(exchangeList []string, branch string) ([]ExchangePair, error) {
 	// Handle edge cases
 	if len(exchangeList) == 0 {
-		return
+		return nil, nil
 	}
 	if len(exchangeList) == 1 && len(strings.TrimSpace(exchangeList[0])) == 0 {
-		return
+		return nil, nil
 	}
 
+	var (
+		allExchangePairs []ExchangePair
+		errs             []error
+	)
 	for _, exchange := range exchangeList {
 		// 1) Read exchange pairs config (e.g. GateIO.json -> map["ETH-USDT"]watchdogDelay)
 		exPairMap, err := GetExchangePairMap(exchange, branch)
 		if err != nil {
-			log.Errorf("GetExchangePairMap for %s: %v", exchange, err)
+			errs = append(errs, fmt.Errorf("GetExchangePairMap for %s: %w", exchange, err))
 			continue
 		}
 
 		// 2) Read symbol identifiers mapping (directory + exchange.json)
 		idMap, err := GetSymbolIdentificationMap(exchange, branch)
 		if err != nil {
-			log.Errorf("GetSymbolIdentificationMap for %s: %v", exchange, err)
+			errs = append(errs, fmt.Errorf("GetSymbolIdentificationMap for %s: %w", exchange, err))
 			continue
 		}
 
@@ -98,11 +103,9 @@ func ExchangePairsFromConfigFiles(exchangeList []string, branch string) (allExch
 	}
 
 	if len(allExchangePairs) == 0 {
-		err = errors.New("no verifiable exchangepairs available")
-		return
+		errs = append(errs, errors.New("no verifiable exchangepairs available"))
 	}
-
-	return
+	return allExchangePairs, errors.Join(errs...)
 }
 
 func ConstructExchangePair(exchange string, pair string, watchDogDelay int64, idMap map[string]Asset) (ExchangePair, error) {

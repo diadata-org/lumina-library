@@ -25,22 +25,21 @@ func Processor(
 	metacontractClient *ethclient.Client,
 	metacontractAddress string,
 	metacontractPrecision int,
-	branchMarketConfig string,
-	branchFeedConfig string,
+	branchConfig string, // git branch of the config repository, for market and feed configs
 	wg *sync.WaitGroup,
 ) {
 
 	log.Info("Processor - Start......")
 
 	// Collector starts collecting trades in the background and sends atomic tradesblocks to @tradesblockChannel.
-	go scrapers.Collector(exchangePairs, pools, tradesblockChannel, triggerChannel, failoverChannel, branchMarketConfig, wg)
+	go scrapers.Collector(exchangePairs, pools, tradesblockChannel, triggerChannel, failoverChannel, branchConfig, wg)
 
 	// Periodically fetch customFeeds (managed via shared state).
 	feedsState := newCustomFeedsState(customFeeds)
 	stopReload := startCustomFeedsReloader(
 		feedsState,
 		time.Duration(watchFeedConfigSeconds)*time.Second,
-		branchFeedConfig,
+		branchConfig,
 		exchangePairs,
 	)
 	defer stopReload()
