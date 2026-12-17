@@ -187,6 +187,11 @@ func (s *AerodromeV1Scraper) watchSwaps(
 					if rawSwap.Raw.Removed { // log reverted by a chain reorg
 						continue
 					}
+					if !isUnidirectionalV2(rawSwap.Amount0In, rawSwap.Amount0Out, rawSwap.Amount1In, rawSwap.Amount1Out) {
+						log.Debugf("AerodromeV1 - skip swap that isn't one token in and the other out (in0=%v, out0=%v, in1=%v, out1=%v), pool=%s, tx=%s",
+							rawSwap.Amount0In, rawSwap.Amount0Out, rawSwap.Amount1In, rawSwap.Amount1Out, address.Hex(), rawSwap.Raw.TxHash.Hex())
+						continue
+					}
 					minRawAmount, _ := swapSanityConfig()
 					rawAmount0, rawAmount1 := v2PriceAmounts(rawSwap.Amount0In, rawSwap.Amount0Out, rawSwap.Amount1In, rawSwap.Amount1Out)
 					if !hasRoundingPrecision(rawAmount0, rawAmount1, minRawAmount) {
@@ -306,9 +311,11 @@ func (s *AerodromeV1Scraper) normalizeSwap(
 	return normalizedSwap, nil
 }
 
+// getSwapDataAero returns price and volume of @swap. It returns (0, 0) for a swap that isn't
+// one token in and the other out.
 func getSwapDataAero(swap AerodromeV1Swap) (price float64, volume float64) {
-	if swap.Amount0In == 0 && swap.Amount0Out == 0 {
-		return 0, 0 // Invalid swap
+	if !isUnidirectionalV2Float(swap.Amount0In, swap.Amount0Out, swap.Amount1In, swap.Amount1Out) {
+		return 0, 0
 	}
 	if swap.Amount0In == 0 {
 		volume = swap.Amount0Out
