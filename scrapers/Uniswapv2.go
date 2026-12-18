@@ -195,6 +195,11 @@ func (s *UniswapV2Scraper) watchSwaps(
 					if rawSwap.Raw.Removed { // log reverted by a chain reorg
 						continue
 					}
+					if !isUnidirectionalV2(rawSwap.Amount0In, rawSwap.Amount0Out, rawSwap.Amount1In, rawSwap.Amount1Out) {
+						log.Debugf("UniswapV2 - skip swap that isn't one token in and the other out (in0=%v, out0=%v, in1=%v, out1=%v), pool=%s, tx=%s",
+							rawSwap.Amount0In, rawSwap.Amount0Out, rawSwap.Amount1In, rawSwap.Amount1Out, address.Hex(), rawSwap.Raw.TxHash.Hex())
+						continue
+					}
 					minRawAmount, _ := swapSanityConfig()
 					rawAmount0, rawAmount1 := v2PriceAmounts(rawSwap.Amount0In, rawSwap.Amount0Out, rawSwap.Amount1In, rawSwap.Amount1Out)
 					if !hasRoundingPrecision(rawAmount0, rawAmount1, minRawAmount) {
@@ -320,8 +325,12 @@ func (s *UniswapV2Scraper) normalizeUniswapSwap(
 	return
 }
 
-// getSwapDataV2 returns price, volume and sell/buy information of @swap
+// getSwapDataV2 returns price, volume and sell/buy information of @swap. It returns (0, 0)
+// for a swap that isn't one token in and the other out.
 func getSwapDataV2(swap UniswapSwap) (price float64, volume float64) {
+	if !isUnidirectionalV2Float(swap.Amount0In, swap.Amount0Out, swap.Amount1In, swap.Amount1Out) {
+		return 0, 0
+	}
 	if swap.Amount0In == float64(0) {
 		volume = swap.Amount0Out
 		price = swap.Amount1In / swap.Amount0Out

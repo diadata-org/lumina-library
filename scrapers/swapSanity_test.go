@@ -58,12 +58,76 @@ func TestV2PriceAmounts(t *testing.T) {
 	}{
 		{"sell token0", big.NewInt(100), zero, zero, big.NewInt(200), 100, 200},
 		{"sell token1", zero, big.NewInt(300), big.NewInt(400), zero, 300, 400},
+		{"nil legs count as zero", big.NewInt(100), nil, nil, big.NewInt(200), 100, 200},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			a0, a1 := v2PriceAmounts(tc.a0In, tc.a0Out, tc.a1In, tc.a1Out)
-			if a0.Int64() != tc.want0 || a1.Int64() != tc.want1 {
+			if a0 == nil || a1 == nil || a0.Int64() != tc.want0 || a1.Int64() != tc.want1 {
 				t.Errorf("got (%v, %v), want (%d, %d)", a0, a1, tc.want0, tc.want1)
+			}
+		})
+	}
+}
+
+// TestIsUnidirectionalV2 covers the flash swap shapes from the manipulation report: a flash
+// swap that repays inside the callback can set three or four legs, and two of them alone give
+// an arbitrary price. Such events must not count as trades.
+func TestIsUnidirectionalV2(t *testing.T) {
+	e18 := func(x float64) *big.Int {
+		f := new(big.Float).Mul(big.NewFloat(x), big.NewFloat(1e18))
+		i, _ := f.Int(nil)
+		return i
+	}
+	zero := big.NewInt(0)
+	testCases := []struct {
+		name                     string
+		a0In, a0Out, a1In, a1Out *big.Int
+		expected                 bool
+	}{
+		{"sell token0", big.NewInt(100), zero, zero, big.NewInt(200), true},
+		{"sell token1", zero, big.NewInt(300), big.NewInt(400), zero, true},
+		{"nil legs count as zero", nil, big.NewInt(300), big.NewInt(400), nil, true},
+		// Report case A: 2,500 TOK and 29.84 WETH in, 30 WETH out.
+		{"flash A: token1 in and out", e18(2500), zero, e18(29.84), e18(30), false},
+		// Report case B: 401,203.6 TOK in, 400,000 TOK and 1e12 wei out.
+		{"flash B: token0 in and out", e18(401203.6), e18(400000), zero, big.NewInt(1e12), false},
+		{"flash C: all four legs", e18(60600), e18(1000), e18(5), e18(30), false},
+		{"same token in and out only", zero, zero, e18(30.09), e18(30), false},
+		{"in only", e18(1), zero, zero, zero, false},
+		{"out only", zero, e18(1), zero, zero, false},
+		{"both in", e18(1), zero, e18(1), zero, false},
+		{"all zero", zero, zero, zero, zero, false},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isUnidirectionalV2(tc.a0In, tc.a0Out, tc.a1In, tc.a1Out); got != tc.expected {
+				t.Errorf("isUnidirectionalV2 = %v, want %v", got, tc.expected)
+			}
+			a0, a1 := v2PriceAmounts(tc.a0In, tc.a0Out, tc.a1In, tc.a1Out)
+			if !tc.expected && (a0 != nil || a1 != nil) {
+				t.Errorf("v2PriceAmounts = (%v, %v), want (nil, nil)", a0, a1)
+			}
+			// The rounding check must reject what v2PriceAmounts rejects.
+			if !tc.expected && hasRoundingPrecision(a0, a1, big.NewInt(0)) {
+				t.Errorf("hasRoundingPrecision accepted a swap that isn't unidirectional")
+			}
+
+			// The float versions used for price and volume must agree.
+			f := func(x *big.Int) float64 {
+				if x == nil {
+					return 0
+				}
+				v, _ := new(big.Float).Quo(new(big.Float).SetInt(x), big.NewFloat(1e18)).Float64()
+				return v
+			}
+			if got := isUnidirectionalV2Float(f(tc.a0In), f(tc.a0Out), f(tc.a1In), f(tc.a1Out)); got != tc.expected {
+				t.Errorf("isUnidirectionalV2Float = %v, want %v", got, tc.expected)
+			}
+			price, volume := getSwapDataV2(UniswapSwap{Amount0In: f(tc.a0In), Amount0Out: f(tc.a0Out), Amount1In: f(tc.a1In), Amount1Out: f(tc.a1Out)})
+			priceAero, volumeAero := getSwapDataAero(AerodromeV1Swap{Amount0In: f(tc.a0In), Amount0Out: f(tc.a0Out), Amount1In: f(tc.a1In), Amount1Out: f(tc.a1Out)})
+			if !tc.expected && (price != 0 || volume != 0 || priceAero != 0 || volumeAero != 0) {
+				t.Errorf("getSwapData returned a trade: V2 (%v, %v), Aero (%v, %v)", price, volume, priceAero, volumeAero)
 			}
 		})
 	}

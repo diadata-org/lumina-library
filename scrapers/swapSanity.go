@@ -93,9 +93,33 @@ func hasRoundingPrecision(amount0, amount1, minRaw *big.Int) bool {
 		new(big.Int).Abs(amount1).Cmp(minRaw) >= 0
 }
 
+// isUnidirectionalV2 reports whether a V2-type Swap event is a plain trade: one token in and
+// the other token out, with the remaining two legs zero.
+//
+// The pair only checks its invariant on the net balances, so a flash swap that repays inside
+// the callback can set three or four legs. Two of them alone then give an arbitrary price and
+// volume at the cost of the flash fee, so such events are not trades for pricing purposes.
+func isUnidirectionalV2(amount0In, amount0Out, amount1In, amount1Out *big.Int) bool {
+	nonzero := func(x *big.Int) bool { return x != nil && x.Sign() != 0 }
+	sellToken0 := nonzero(amount0In) && nonzero(amount1Out) && !nonzero(amount0Out) && !nonzero(amount1In)
+	sellToken1 := nonzero(amount1In) && nonzero(amount0Out) && !nonzero(amount0In) && !nonzero(amount1Out)
+	return sellToken0 || sellToken1
+}
+
+// isUnidirectionalV2Float is isUnidirectionalV2 for amounts already scaled by decimals.
+func isUnidirectionalV2Float(amount0In, amount0Out, amount1In, amount1Out float64) bool {
+	sellToken0 := amount0In != 0 && amount1Out != 0 && amount0Out == 0 && amount1In == 0
+	sellToken1 := amount1In != 0 && amount0Out != 0 && amount0In == 0 && amount1Out == 0
+	return sellToken0 || sellToken1
+}
+
 // v2PriceAmounts returns the raw amounts that determine the price of a V2-type swap,
-// consistent with getSwapDataV2/getSwapDataAero.
+// consistent with getSwapDataV2/getSwapDataAero. It returns (nil, nil) for a swap that isn't
+// unidirectional (see isUnidirectionalV2).
 func v2PriceAmounts(amount0In, amount0Out, amount1In, amount1Out *big.Int) (amount0, amount1 *big.Int) {
+	if !isUnidirectionalV2(amount0In, amount0Out, amount1In, amount1Out) {
+		return nil, nil
+	}
 	if amount0In == nil || amount0In.Sign() == 0 {
 		return amount0Out, amount1In
 	}
